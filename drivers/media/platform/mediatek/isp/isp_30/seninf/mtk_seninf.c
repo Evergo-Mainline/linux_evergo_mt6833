@@ -1659,15 +1659,28 @@ static ssize_t mtk_seninf_dump_read(struct file *file, char __user *ubuf,
 	struct mtk_seninf *priv = file->private_data;
 	char buf[256];
 	unsigned int off = *ppos;
+	size_t room = count < sizeof(buf) ? count : sizeof(buf);
 	int n = 0;
 
 	if (off >= 0xb000)
 		return 0;
-	while (n < (int)sizeof(buf) - 32 && off < 0xb000) {
+
+	/*
+	 * Stay inside both our own buffer and the caller's.  The earlier
+	 * version bounded only the former and then copy_to_user()'d up to 256
+	 * bytes whatever ``count`` was, so any reader with a smaller buffer
+	 * (cat included) had its memory scribbled on and died with SIGSEGV
+	 * instead of just reading the file.
+	 *
+	 * Every line is exactly 16 bytes: "%04x = %08x\n".
+	 */
+	while (n + 16 <= (int)room && off < 0xb000) {
 		n += scnprintf(buf + n, sizeof(buf) - n, "%04x = %08x\n",
 			       off, readl(priv->base + off));
 		off += 4;
 	}
+	if (!n)
+		return 0;
 	*ppos = off;
 	if (copy_to_user(ubuf, buf, n))
 		return -EFAULT;
