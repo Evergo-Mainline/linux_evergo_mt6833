@@ -910,8 +910,31 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	pm_runtime_enable(dev);
+	/*
+	 * drvdata has to be in place before the device may resume:
+	 * pm_runtime_resume_and_get() below calls mtk_smi_common_resume(),
+	 * which starts with dev_get_drvdata(dev) and would otherwise
+	 * dereference NULL (b515: NULL pointer at common->plat, offset 0x18).
+	 */
 	platform_set_drvdata(pdev, common);
+	pm_runtime_enable(dev);
+
+	/*
+	 * Buses whose consumers are not modelled in Linux must not power
+	 * themselves down.  MT6833 is such a case: mainline mtk-drm never takes
+	 * an SMI larb, so when the camera larbs release their reference the
+	 * common autosuspends, gates CLK_MM_SMI_COMMON and CLK_MM_SMI_GALS, and
+	 * OVL0's read requests stall -- its frame-done interrupt stops a few
+	 * frames after the camera probe and every later commit dies in
+	 * "vblank wait timed out".  Opt in from the DT.
+	 */
+	if (of_property_read_bool(dev->of_node, "mediatek,pm-always-on")) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return ret;
+		dev_info(dev, "kept powered on (mediatek,pm-always-on)\n");
+	}
+
 	return 0;
 }
 
