@@ -1358,6 +1358,13 @@
 				 <&mmsys CLK_MM_SMI_GALS>,
 				 <&mmsys CLK_MM_SMI_GALS>;
 			clock-names = "apb", "smi", "gals0", "gals1";
+			/*
+			 * The display path (OVL0 -> RDMA0) goes through this common but
+			 * mainline mtk-drm never takes an SMI larb, so nothing would keep
+			 * it powered: the first camera larb release suspends it and the
+			 * display's SMI traffic stops mid-frame.  Keep the clocks on.
+			 */
+			mediatek,pm-always-on;
 		};
 
 		smi_larb13: smi-larb@1a001000 {
