@@ -771,6 +771,11 @@ static void seninf_enable_test_pattern(struct mtk_seninf *priv,
 /* MT6833 (ISP6s) has a different SENINF register layout than the MT8365
  * templates: TOP mux at 0x0010, CAM_MUX packed in 0x0400.., CSI2 control at
  * 0x0210, CSI2 block at 0x0a00, MUX control at 0x0d00 (enable is BIT(0)).
+ * When this table was first captured, six registers the vendor sets were
+ * missing from it: 0x0100, 0x02f8 and the 0x0618/0x061c pair (plus the same
+ * pair in the CSI2 instance-2 window at 0x2618/0x261c).  They are added here
+ * because everything else in the snapshot matched byte for byte, so these were
+ * the only writes we did not make at all.
  */
 struct mt6833_seninf_reg {
 	u16 off;
@@ -786,6 +791,8 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 	{ 0x0084, 0x00000100 },
 	{ 0x00f8, 0x00ff0000 },
 	{ 0x00fc, 0x000f0040 },
+	{ 0x0100, 0x02800000 },
+	{ 0x02f8, 0x00ff0000 },
 	{ 0x0400, 0x03020100 },
 	{ 0x0404, 0x07060104 },
 	{ 0x0408, 0x0b0a0908 },
@@ -816,6 +823,8 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 	{ 0x05d0, 0x00000002 },
 	{ 0x05e0, 0x00000002 },
 	{ 0x05f0, 0x00000002 },
+	{ 0x0618, 0x00010030 },
+	{ 0x061c, 0x87654321 },
 	{ 0x0d00, 0x00000001 },
 	{ 0x0d04, 0x001f0208 },
 	{ 0x0d10, 0x80000000 },
@@ -825,6 +834,8 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 	{ 0x2200, 0x00000001 },
 	{ 0x2210, 0x00000001 },
 	{ 0x22f8, 0x00ff0000 },
+	{ 0x2618, 0x00010030 },
+	{ 0x261c, 0x87654321 },
 	{ 0x2a00, 0x0000000f },
 	{ 0x2a04, 0x001f0036 },
 	{ 0x2a10, 0x00000106 },
@@ -869,7 +880,7 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	unsigned int port = input->pad;
 	unsigned int mux_id = mux->mux_id;
 	unsigned int k = MT6833_CAMSV_CAMMUX;
-	unsigned int off, shift, val;
+	unsigned int off, val;
 
 	/* TOP PHY control for this CSI port: D-PHY mode. */
 	off = 0x60 + 4 * port;
@@ -912,24 +923,62 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	writel(0x03020202, priv->base + MT6833_TOP_MUX_CTRL);
 
 	/*
-	 * Do not reprogram the CAM_MUX crossbar here: the vendor golden
-	 * tables above already map cammux 5 to SENINF mux 1 (0x07060104 at
-	 * 0x0404).  Overwriting it with the pipeline mux id (0) cut the
-	 * CAMSV off from the CSI-2 data and left it with VS-only interrupts.
+	 * Routing, taken from the stock Android snapshot.
+	 *
+	 * On the vendor stack the sensor's two virtual channels fan out to two
+	 * different consumers, and the crossbar says so plainly:
+	 *
+	 *   0x04404 = 0x07060104  -- cammux4<-4, cammux5<-1, cammux6<-6, ...
+	 *   0x04410 = 0x0000e021  -- only cammux0 and cammux5 enabled
+	 *   0x04420 = 0x002b0003  -- cammux0: VC0, data type 0x2b (RAW10)
+	 *   0x04434 = 0x00300103  -- cammux5: VC1, data type 0x30
+	 *
+	 * cammux0 carries mux0's VC0 / 4080x3072 stream to CAM_A (the full ISP,
+	 * driven by its command queue); cammux5 carries mux1's VC1 /
+	 * 636x3056 stream to CAMSV.  See
+	 * Documentation/driver-api/media/mediatek-mt6833-camera.rst.
+	 *
+	 * This tree drives CAMSV, so cammux5 is repointed at whichever mux we
+	 * actually started, and its option word and check window are rewritten
+	 * for VC0 / RAW10 at our geometry.  Note that CAM_A's CTL_START at
+	 * 0x1a030074 reading 0 in a vendor dump does not mean the ISP is idle:
+	 * that address is the write-only trigger, and the status is at
+	 * CAM_REG_CTL_START_ST (0x0078).
+	 *
+	 * The previous revision of this function fanned every cammux out to the
+	 * mux it had just programmed and overwrote all sixteen option and check
+	 * windows, destroying the rest of the snapshot; keep the snapshot
+	 * intact and change one thing at a time.
 	 */
-	/* Route cammux5 (CAMSV3/CAM_A input) to the mux instance we start. */
-	{
-		u32 cm = readl(priv->base + 0x0404);
-		cm &= ~(0xffu << 8);
-		cm |= (mux_id & 0xf) << 8;
-		writel(cm, priv->base + 0x0404);
-	}
-	writel(0x0000ffff, priv->base + 0x0410);
-	writel(0x0000ffff, priv->base + 0x0418);
-	writel(0x0000ab80, priv->base + MT6833_CAM_MUX_OPT + 4 * k);
+	writel(0x03020100, priv->base + MT6833_CAM_MUX_CTRL);
+	/* cammux5 follows whichever mux the driver actually allocated. */
+	writel(0x07060000 | (u32)(mux_id & 0xf) << 8 | 0x04,
+	       priv->base + MT6833_CAM_MUX_CTRL + 4);
+	writel(0x0b0a0908, priv->base + MT6833_CAM_MUX_CTRL + 8);
+	writel(0x0f0e0d0c, priv->base + MT6833_CAM_MUX_CTRL + 12);
+	writel(0x0000e021, priv->base + 0x0410);
+
+	/* cammux0 (-> CAM_A) and cammux5 (-> CAMSV): VC0, RAW10, our size. */
+	writel(0x002b0003, priv->base + MT6833_CAM_MUX_OPT);
+	writel(0x002b0003, priv->base + MT6833_CAM_MUX_OPT + 4 * k);
+	writel(0x00000002, priv->base + MT6833_CAM_MUX_CHK0);
+	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1);
+	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1 + 4);
 	writel(0x00000002, priv->base + MT6833_CAM_MUX_CHK0 + 0x10 * k);
 	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k);
-	writel(0x0c000ff0, priv->base + 0x0500 + 0x10 * k + 8);
+	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k + 4);
+
+	/*
+	 * Note on 0x1d00: that address is not a "mirror" of the mux block, it
+	 * is mux1's own register window (the vendor stride is 0x0d00 + 0x1000
+	 * * i, and 0x1d00 + 0x1a004000 = 0x1a005d00).  On stock it is the mux
+	 * that feeds cammux5/CAMSV, configured with SRC_SEL 9 rather than 8,
+	 * i.e. it watches the sensor's second virtual channel.  We only drive
+	 * VC0, so it stays disabled here instead of being fed a stream that
+	 * never arrives.
+	 */
+	if (mux->base != priv->base + 0x1d00)
+		writel(0x00000000, priv->base + 0x1d00);
 
 	dev_info(priv->dev,
 		 "mt6833 start: port %u intf %u mux %u cammux %u csi2=%08x\n",
@@ -1607,9 +1656,6 @@ static int mtk_seninf_v4l2_register(struct mtk_seninf *priv)
 
 	return 0;
 
-err_unreg_notifier:
-	v4l2_async_nf_unregister(&priv->notifier);
-	media_device_unregister(&priv->media_dev);
 err_unreg_subdev:
 	v4l2_device_unregister_subdev(sd);
 err_cleanup_subdev:
