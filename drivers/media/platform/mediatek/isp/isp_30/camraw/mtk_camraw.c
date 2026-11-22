@@ -34,8 +34,13 @@ struct camraw_dev {
 	unsigned int status_cnt;
 	unsigned int cq_armed;
 	unsigned int cq_started;
+	unsigned int cq_wr;     /* descriptor slots written by cqfill */
+	unsigned int cq_ntx;    /* descriptors to submit (0 = all of cq_wr) */
+	unsigned int rd_off;    /* regdump window start (byte offset) */
+	unsigned int rd_n;      /* regdump window length in u32 words */
 	struct cmdq_client *cmdq;
 	void __iomem *gce_regs;
+	void __iomem *camsys;	/* 0x1a000000, for CG_CON/CG_SET/CG_CLR */
 	struct clk_bulk_data *clks;
 	int num_clks;
 	void *buf;
@@ -173,6 +178,240 @@ static irqreturn_t mtk_camraw_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+
+
+#define CAMRAW_CAMSYS_BASE 0x1a000000
+#define CAMRAW_CAMSYS_SIZE 0x1000
+
+static ssize_t camraw_camsys_write(struct file *file, const char __user *ubuf,
+                                   size_t count, loff_t *ppos)
+{
+	/* single_open() owns file->private_data; our dev is in seq_file.private */
+	struct seq_file *m = file->private_data;
+	struct camraw_dev *cr = m->private;
+	char buf[96];
+	u32 off, val;
+
+	if (!cr->camsys)
+		return -ENODEV;
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (sscanf(buf, "%x %x", &off, &val) != 2)
+		return -EINVAL;
+	if (off > 0xfff || (off & 3))
+		return -EINVAL;
+
+	writel(val, cr->camsys + off);
+	dev_info(cr->dev, "camsys wr %03x = %08x (CG_CON now %08x)\n",
+		 off, val, readl(cr->camsys));
+	return count;
+}
+
+static int camraw_camsys_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+
+	if (!cr->camsys)
+		return -ENODEV;
+	seq_printf(s, "CG_CON=%08x\n", readl(cr->camsys));
+	return 0;
+}
+
+static int camraw_camsys_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_camsys_show, inode->i_private);
+}
+
+static const struct file_operations camraw_camsys_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_camsys_open,
+	.read = seq_read,
+	.write = camraw_camsys_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static ssize_t camraw_cqreset_write(struct file *file, const char __user *ubuf,
+                                    size_t count, loff_t *ppos)
+{
+	struct camraw_dev *cr = file->private_data;
+
+	cr->cq_wr = 0;
+	dev_info(cr->dev, "cqreset: descriptor pointer cleared\n");
+	return count;
+}
+
+static const struct file_operations camraw_cqreset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = camraw_cqreset_write,
+	.llseek = default_llseek,
+};
+
+/* cqfill -- append one {addr, value} descriptor into the capture buffer */
+static ssize_t camraw_cqfill_write(struct file *file, const char __user *ubuf,
+                                   size_t count, loff_t *ppos)
+{
+	struct camraw_dev *cr = file->private_data;
+	char buf[96];
+	u32 addr, val;
+	u32 *cq = cr->buf;	/* must be the coherent block cqsched points at */
+	unsigned int limit = CAMRAW_SIZE / 8;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (sscanf(buf, "%x %x", &addr, &val) != 2)
+		return -EINVAL;
+	if (!cq || cr->cq_wr >= limit)
+		return -ENOSPC;
+
+	cq[cr->cq_wr * 2] = addr;
+	cq[cr->cq_wr * 2 + 1] = val;
+	cr->cq_wr++;
+	return count;
+}
+
+static const struct file_operations camraw_cqfill_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = camraw_cqfill_write,
+	.llseek = default_llseek,
+};
+/*
+ * cqsize -- how many descriptor slots cqsched should submit.
+ *
+ * cqfill always appends, so there is no way to put a payload next to a
+ * descriptor and submit only the descriptor.  Writing N here makes cqsched
+ * program SIZE with N*8 while the buffer still holds everything cqfill wrote;
+ * slots past N act as data the engine can point at, not commands.
+ */
+static ssize_t camraw_cqsize_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct camraw_dev *cr = file->private_data;
+	char buf[16];
+	unsigned int n;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (kstrtouint(buf, 0, &n))
+		return -EINVAL;
+	if (n > 439)		/* CQ_THR0_SIZE / 8 */
+		return -EINVAL;
+	cr->cq_ntx = n;
+	return count;
+}
+
+static const struct file_operations camraw_cqsize_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = camraw_cqsize_write,
+	.llseek = default_llseek,
+};
+static int camraw_cqdump_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+	u32 *cq = cr->buf;	/* must be the coherent block cqsched points at */
+	unsigned int i;
+
+	seq_printf(s, "count=%u size_bytes=%u\n", cr->cq_wr, cr->cq_wr * 8);
+	if (!cq)
+		return 0;
+	for (i = 0; i < cr->cq_wr; i++)
+		seq_printf(s, "%08x %08x\n", cq[i * 2], cq[i * 2 + 1]);
+	return 0;
+}
+
+static int camraw_cqdump_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_cqdump_show, inode->i_private);
+}
+
+static const struct file_operations camraw_cqdump_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_cqdump_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/*
+ * regdump -- read-only window into the CAM_A register block.
+ *
+ * poke always writes before it reads, so it cannot observe a register
+ * without disturbing it.  Write "offset words" here, then read back a
+ * listing of that many u32 words.  This is the only way to look at the
+ * CQ state (0x200 / 0x210 / 0x214 / 0x218) without side effects.
+ */
+static ssize_t camraw_regdump_write(struct file *file, const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	/*
+	 * open() goes through single_open(), which stores a struct seq_file in
+	 * file->private_data and keeps our camraw_dev in seq_file.private.
+	 * Taking file->private_data as the camraw_dev here would scribble over
+	 * the seq_file instead of the driver state, leaving rd_n at zero and
+	 * making reads come back empty.
+	 */
+	struct seq_file *m = file->private_data;
+	struct camraw_dev *cr = m->private;
+	char buf[32];
+	unsigned int off, n;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (sscanf(buf, "%x %u", &off, &n) != 2)
+		return -EINVAL;
+	if ((off & 3) || off > 0x7ff0)
+		return -EINVAL;
+	if (n == 0 || n > 64)
+		return -EINVAL;
+	if (off + n * 4 > 0x8000)
+		return -EINVAL;
+	cr->rd_off = off;
+	cr->rd_n = n;
+	return count;
+}
+
+static int camraw_regdump_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+	unsigned int i;
+
+	if (!cr->rd_n)
+		return 0;
+	for (i = 0; i < cr->rd_n; i++)
+		seq_printf(s, "%04x %08x\n", cr->rd_off + i * 4,
+			   readl(cr->regs + cr->rd_off + i * 4));
+	return 0;
+}
+
+static int camraw_regdump_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_regdump_show, inode->i_private);
+}
+
+static const struct file_operations camraw_regdump_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_regdump_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+	.write = camraw_regdump_write,
+};
+
 static ssize_t camraw_cqsched_write(struct file *file, const char __user *ubuf,
 				    size_t count, loff_t *ppos)
 {
@@ -190,14 +429,31 @@ static ssize_t camraw_cqsched_write(struct file *file, const char __user *ubuf,
 
 	if (val == 1) {
 		/* program the CQ thread for the ring in camraw buffer */
-		writel(0x112, cr->regs + 0x200);
-		writel(0x21, cr->regs + 0x210);
-		writel(0xDB8, cr->regs + 0x218);
+		/*
+		 * Order matters: BASEADDR and SIZE must be in place *before* CTL,
+		 * because CTL bit 5 appears to make the thread run immediately.
+		 * The old order wrote CTL first, so the engine started against
+		 * whatever BASEADDR held (zero) and never executed anything --
+		 * cqcnt stayed 0 while everything else looked healthy.
+		 *
+		 * Do NOT write 0x200 (CAM_REG_CAMCQ_CQ_EN).  The vendor driver
+		 * only ever does read-modify-write on it, touching just bit20
+		 * (SCQ mode: "SCQ does not support CQ recovery") and bit28
+		 * (debug enable).  bits 1/4/8 have no definition anywhere in
+		 * cam_regs.h, and a blind write has been observed to hang the
+		 * block.  Drive only the per-thread registers here.
+		 */
+		writel(cr->cq_ntx ? cr->cq_ntx * 8 :
+		       (cr->cq_wr ? cr->cq_wr * 8 : 0xDB8),
+		       cr->regs + 0x218);
 		writel((u32)cr->phys, cr->regs + 0x214);
+		wmb();	/* descriptors are in coherent memory; order them first */
+		writel(0x21, cr->regs + 0x210);
 		cr->cq_armed = 1;
 		cr->cq_started = 0;
-		dev_info(cr->dev, "cqsched armed: base=%pad size=%x\n",
-			 &cr->phys, 0xDB8);
+		dev_info(cr->dev, "cqsched armed: base=%pad descs=%u/%u size=%u\n",
+			 &cr->phys, cr->cq_ntx ? cr->cq_ntx : cr->cq_wr,
+			 cr->cq_wr, (cr->cq_ntx ? cr->cq_ntx : cr->cq_wr) * 8);
 	} else {
 		cr->cq_armed = 0;
 		dev_info(cr->dev, "cqsched disarmed\n");
@@ -349,6 +605,38 @@ static ssize_t camraw_pbuf_write(struct file *file, const char __user *ubuf,
 	return count;
 }
 
+
+static ssize_t camraw_poke_write(struct file *file, const char __user *ubuf,
+                                 size_t count, loff_t *ppos)
+{
+	struct camraw_dev *cr = file->private_data;
+	char buf[96];
+	u32 off, val;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%x %x", &off, &val) != 2)
+		return -EINVAL;
+	if (off > 0xffff || (off & 3))
+		return -EINVAL;
+
+	writel(val, cr->regs + off);
+	dev_info(cr->dev, "camraw poke %05x = %08x (read %08x)\n",
+		 off, val, readl(cr->regs + off));
+	return count;
+}
+
+static const struct file_operations camraw_poke_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = camraw_poke_write,
+	.llseek = default_llseek,
+};
+
 static const struct file_operations camraw_pbuf_fops = {
 	.owner = THIS_MODULE,
 	.open = camraw_open,
@@ -456,6 +744,14 @@ static int mtk_camraw_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	cr->camsys = devm_ioremap(&pdev->dev, CAMRAW_CAMSYS_BASE,
+				  CAMRAW_CAMSYS_SIZE);
+	if (cr->camsys)
+		dev_info(&pdev->dev, "camsys mapped, CG_CON=%08x\n",
+			 readl(cr->camsys));
+	else
+		dev_warn(&pdev->dev, "camsys ioremap failed\n");
+
 	cr->buf = dma_alloc_coherent(&pdev->dev, CAMRAW_SIZE, &cr->phys,
 				     GFP_KERNEL);
 	if (!cr->buf) {
@@ -509,8 +805,22 @@ static int mtk_camraw_probe(struct platform_device *pdev)
 					 &camraw_pbuf_fops);
 	debugfs_create_file("physaddr", 0444, cr->dir, cr,
 					 &camraw_pphys_fops);
+	debugfs_create_file("poke", 0200, cr->dir, cr,
+					 &camraw_poke_fops);
+	debugfs_create_file("cqreset", 0200, cr->dir, cr,
+					 &camraw_cqreset_fops);
+	debugfs_create_file("cqfill", 0200, cr->dir, cr,
+					 &camraw_cqfill_fops);
+	debugfs_create_file("cqsize", 0200, cr->dir, cr,
+					 &camraw_cqsize_fops);
+	debugfs_create_file("cqdump", 0444, cr->dir, cr,
+					 &camraw_cqdump_fops);
+	debugfs_create_file("camsys", 0644, cr->dir, cr,
+					 &camraw_camsys_fops);
 	debugfs_create_file("cqsched", 0200, cr->dir, cr,
 					 &camraw_cqsched_fops);
+	debugfs_create_file("regdump", 0644, cr->dir, cr,
+					 &camraw_regdump_fops);
 	debugfs_create_file("gce", 0200, cr->dir, cr,
 					 &camraw_gce_fops);
 	debugfs_create_file("gcepa", 0200, cr->dir, cr,
