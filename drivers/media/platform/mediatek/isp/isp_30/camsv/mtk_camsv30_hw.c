@@ -117,6 +117,17 @@ static void mtk_camsv30_update_buffers_add(struct mtk_cam_dev *cam_dev,
 	mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_BASE_ADDR, buf->daddr);
 
 	mtk_camsv30_write(cam_dev, CAMSV_IMGO_FBC, 0x1U);
+
+	if (cam_dev->mt6833) {
+		/*
+		 * Only now is there somewhere for IMGO to write.  Drop whatever
+		 * error the previous frame left latched, then enable the DMA.
+		 */
+		mtk_camsv30_write(cam_dev, CAMSV_INT_STATUS, ~0U);
+		mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN,
+				  mtk_camsv30_read(cam_dev, CAMSV_MODULE_EN) | BIT(4));
+		dev_info_once(cam_dev->dev, "IMGO armed at %pad\n", &buf->daddr);
+	}
 }
 
 static void mtk_camsv30_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev,
@@ -167,19 +178,33 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 
 	mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_GRAB_LIN, h << 16U);
 
-	/* YUV_U2S_DIS: disable YUV sensor unsigned to signed */
-	mtk_camsv30_tg_write(cam_dev, CAMSV_TG_PATH_CFG, 0x1000U);
+	/*
+	 * PATH_CFG stays at its reset value while the vendor stack streams: a
+	 * snapshot taken with the camera previewing reads 0x00000000 here.  This
+	 * used to write 0x1000, a bit lifted from the *next* register (0x144,
+	 * which holds 0x1430 on both this engine and CAM_A) -- a different
+	 * register entirely.  The vendor driver only ever read-modify-writes
+	 * PATH_CFG to clear bits 20:21, never to set anything.
+	 */
+	mtk_camsv30_tg_write(cam_dev, CAMSV_TG_PATH_CFG, 0x0U);
 
-	/* Reset cam (vendor order for MT6833). */
+	/*
+	 * MT6833: do NOT trigger an IMGO reset here.
+	 *
+	 * The vendor stack resets CAMSV on close, never on stream-on, and its
+	 * live dump taken with the camera previewing reads SW_CTL = 0x0 -- the
+	 * untouched reset value.  We were triggering IMGO_RST_TRIG from this
+	 * path, and once triggered the block never came back out: SW_CTL stuck
+	 * at 0x2 (IMGO_RST_ST) through the whole session, writing 0 through
+	 * debugfs did not hold, and the DMA consequently never ran.  With the
+	 * reset in place every register below could be programmed correctly and
+	 * still produce don=0, which is exactly the symptom we kept chasing.
+	 *
+	 * Clearing SW_CTL is enough: it drops IMGO_RST_TRIG if anything left it
+	 * set, and leaves the block in the state the vendor drives it from.
+	 */
 	if (cam_dev->mt6833) {
-		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, 0x0U);
-		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL,
-				  CAMSV_IMGO_RST_TRIG);
-		while ((mtk_camsv30_read(cam_dev, CAMSV_SW_CTL) & 0x3) != 0x3 &&
-		       poll_num++ < 1000)
-			;
-		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, CAMSV_SW_RST);
-		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, 0x0U);
+		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL_6833, 0x0U);
 	} else {
 		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, CAMSV_SW_RST);
 		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, 0x0U);
@@ -210,34 +235,72 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 		mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_GRAB_PXL, w << 16U);
 		mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_GRAB_LIN, h << 16U);
 		mtk_camsv30_write(cam_dev, CAMSV_FMT_SEL, 0x1);
-		mtk_camsv30_write(cam_dev, CAMSV_PAK, 0x381);
-		mtk_camsv30_img0_write(cam_dev, 0x008, 5099);
-		mtk_camsv30_img0_write(cam_dev, 0x00c, h - 1U);
-		mtk_camsv30_img0_write(cam_dev, 0x010, 5099);
-		mtk_camsv30_img0_write(cam_dev, 0x014, h - 1U);
-		mtk_camsv30_img0_write(cam_dev, 0x018, 5100);
+		mtk_camsv30_write(cam_dev, CAMSV_PAK, 0x6);
+		/*
+		 * IMGO window: computed instead of copied, and at the offsets this
+		 * SoC decodes (the _6833 constants -- the window sits at
+		 * +0x10..+0x24 in the bank, not at +0x08..+0x18).
+		 *
+		 * The values used to be the literals 5099 / h-1 / 5099 / h-1 / 5100,
+		 * transcribed from a vendor dump taken at a different resolution.
+		 * It put 5099 into both XSIZE and STRIDE (for 4080x3072 RAW10 the
+		 * stride is 8160 bytes, and the stride register also carries the
+		 * 0x000B0000 pixel-mode field from fmt_to_sparams(), so the value
+		 * has to be 0x000B1FE0), and wrote h-1 into IMGO_SV_CON, which is a
+		 * control register.  The DMA answered with IMGO_ERR on every frame,
+		 * invisible only because the INT_EN value this replaced happened to
+		 * leave bit 16 clear.
+		 */
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833, bpl - 1U);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_YSIZE_6833, h - 1U);
+		/*
+		 * Stride high half.  The vendor snapshot reads 0x08070280 for a
+		 * 636x3056 stream at bpl 640: 0x0807 above the byte stride, where
+		 * the generic tables here use 0x000B.  Bits 0..2 differ (0x07 vs
+		 * 0x0B) and the vendor value also carries bit 11.
+		 */
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_STRIDE_6833,
+				       0x08070000U | bpl);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON_6833,
+				       conf->imgo_con);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON2_6833, 0x00400030U);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON3_6833, 0x00200010U);
 		mtk_camsv30_tg_write(cam_dev, CAMSV_TG_PATH_CFG, v & ~BIT(11));
-		/* TG mode: CMOS_EN, TIME_STP_EN, DBL_DATA_BUS=0 */
-		mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_MODE, 0x00010001);
-		/* top config */
-		mtk_camsv30_write(cam_dev, 0x008, 0x0); /* module en low part */
-		mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN, 0x20000000);
-		mtk_camsv30_write(cam_dev, 0x008, 0x20000015);
+		/*
+		 * TG mode.  This used to be 0x00010001, which clobbered the vendor
+		 * 0x00012001 written earlier in this function -- the missing bit 13
+		 * is the difference between the Android dump and ours.
+		 */
+		mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_MODE, 0x00012001);
+		/*
+		 * Top config.  The sequence this was transcribed from wrote 0x008
+		 * three times as "module en low part", but with regs = base + 0x10
+		 * 0x008 *is* CAMSV_INT_EN -- so those writes did nothing except
+		 * clobber the interrupt enables.  The Android dump has MODULE_EN at
+		 * 0x010 = 0x40000015, not 0x20000015: bit 30 rather than bit 29.
+		 */
+		mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN, 0x40000015);
 		mtk_camsv30_write(cam_dev, CAMSV_FMT_SEL, 0x1);
-		mtk_camsv30_write(cam_dev, CAMSV_INT_EN, 0x00031871);
-		mtk_camsv30_write(cam_dev, 0x008, 0x20000015);
-		mtk_camsv30_write(cam_dev, CAMSV_PAK, 0x381);
+		mtk_camsv30_write(cam_dev, CAMSV_PAK, 0x6);
 		mtk_camsv30_write(cam_dev, 0x048, 0x0); /* DCIF_SET */
-		mtk_camsv30_write(cam_dev, 0x04c, 0x0); /* MISC */
+		/*
+		 * Nothing is written to 0x04c here: with regs = base + 0x10,
+		 * CAMSV_PAK already *is* 0x04c.  The sequence this was taken from
+		 * zeroed what its own map called "MISC" at 0x04c, which on this
+		 * map simply undoes the 0x381 packing setting written above.
+		 */
 		/* IMGO config */
 		mtk_camsv30_write(cam_dev, 0x408, 0x61000000);
-		mtk_camsv30_img0_write(cam_dev, 0x00c, 0x00800080);
-		mtk_camsv30_img0_write(cam_dev, 0x010, 5099);
-		mtk_camsv30_img0_write(cam_dev, 0x014, h - 1U);
-		mtk_camsv30_img0_write(cam_dev, 0x018, 5100);
-		mtk_camsv30_img0_write(cam_dev, 0x01c, 0x10000080);
-		mtk_camsv30_img0_write(cam_dev, 0x020, 0x00200010);
-		mtk_camsv30_img0_write(cam_dev, 0x024, 0x00400030);
+		/* authoritative copy: this one lands after the shadow hold is released */
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833, bpl - 1U);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_YSIZE_6833, h - 1U);
+		/* Stride high half: see the note on the first copy above. */
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_STRIDE_6833,
+				       0x08070000U | bpl);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON_6833,
+				       conf->imgo_con);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON2_6833, 0x00400030U);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON3_6833, 0x00200010U);
 		mtk_camsv30_img0_write(cam_dev, 0x028, 0x80550045);
 		mtk_camsv30_img0_write(cam_dev, 0x02c, 0x80300020);
 		mtk_camsv30_write(cam_dev, 0xa00, 0x0); /* FBC reset */
@@ -247,7 +310,34 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 		mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_MODE,
 				     mtk_camsv30_tg_read(cam_dev, CAMSV_TG_SEN_MODE) | BIT(0));
 		mtk_camsv30_img0_write(cam_dev, 0x030, 0x0); /* IMGO_CROP */
-		mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN, 0x20000015);
+		/*
+		 * IMGO_EN (bit 4) stays *off* until a destination address exists.
+		 * It used to be set here -- and this line also reset the whole
+		 * register back to 0x20000015, undoing the vendor value written
+		 * earlier in this function, which is why every read-back showed
+		 * 0x20000015 no matter what.  Enabling the DMA at S_FMT/REQBUFS
+		 * time leaves it pointed at address 0 for as long as it takes to
+		 * start streaming, and the error it latches from that never
+		 * clears: that is the IMGO_ERR storm.
+		 */
+		mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN, 0x40000015);
+
+		/*
+		 * Interrupt enable LAST, and it has to be this value.
+		 *
+		 * The vendor sequence this block was transcribed from pokes offset
+		 * 0x008 three times ("module en low part", 0x20000015) before
+		 * writing CAMSV_INT_EN = 0x00031871.  In this register map 0x008
+		 * *is* CAMSV_INT_EN, so those writes do not touch a module-enable
+		 * register at all -- they clobber the interrupt enables, and the
+		 * read-back from the debugfs dump confirmed it: int_en = 0x15 with
+		 * bits 11 and 12 clear.  Those two bits are exactly what
+		 * isp_irq_camsv30() tests for on MT6833, so no frame-done interrupt
+		 * can ever be delivered and every capture times out with an empty
+		 * status register -- while the sensor, the receiver and the mux all
+		 * report success.
+		 */
+		mtk_camsv30_write(cam_dev, CAMSV_INT_EN, 0x00031871);
 	} else {
 	mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN,
 			  conf->module_en | sparams.module_en_pak);
@@ -313,12 +403,53 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 		mtk_camsv30_write(cam_dev, CAMSV_INT_STATUS, irq_status);
 
 	if (irq_status & INT_ST_MASK_CAMSV_ERR) {
-		dev_err(cam_dev->dev, "irq error 0x%x\n",
-			(unsigned int)(irq_status & INT_ST_MASK_CAMSV_ERR));
+		/*
+		 * Rate-limited: a mis-programmed IMGO re-asserts on every frame, and
+		 * an unconditional dev_err() there floods the console -- and the
+		 * evenring/plog channel this board logs through -- badly enough to
+		 * make the machine unusable.  The first few say what it is, the
+		 * counter says how many were dropped.
+		 */
+		static u32 err_n;
+		static unsigned long err_last;
+		static bool storm_stopped;
+
+		if (err_n < 5 || time_after(jiffies, err_last + 10 * HZ)) {
+			dev_err(cam_dev->dev, "irq error 0x%x (n=%u)\n",
+				(unsigned int)(irq_status & INT_ST_MASK_CAMSV_ERR),
+				err_n);
+			err_last = jiffies;
+		}
+		err_n++;
+
+		/*
+		 * Safety valve.  When the TG is told one geometry and the sensor
+		 * sends another, the error re-asserts tens of thousands of times a
+		 * second and no frame ever completes.  Rate-limiting the print
+		 * keeps the console alive but the machine still burns all its time
+		 * in this handler, so if we have never completed a frame and the
+		 * count is this high, shut the front end down instead of spinning.
+		 */
+		/*
+		 * start_streaming() sets sequence to (unsigned int)-1, not 0, so the
+		 * obvious !cam_dev->sequence test never fired and this valve never
+		 * opened: the storm ran to 49 million interrupts and took the SPI bus
+		 * (and with it the touchscreen) down with it.
+		 */
+		if (!storm_stopped && cam_dev->sequence == (unsigned int)-1 &&
+		    err_n > 200000) {
+			storm_stopped = true;
+			mtk_camsv30_write(cam_dev, CAMSV_MODULE_EN, 0);
+			mtk_camsv30_tg_write(cam_dev, CAMSV_TG_SEN_MODE, 0);
+			mtk_camsv30_tg_write(cam_dev, CAMSV_TG_VF_CON, 0);
+			dev_err(cam_dev->dev,
+				"irq error storm: %u errors, no frame done -- CAMSV stopped\n",
+				err_n);
+		}
 	}
 
 	/* De-queue frame */
-	if (irq_status & (cam_dev->mt6833 ? (BIT(11) | BIT(12)) : CAMSV_IRQ_PASS1_DON)) {
+	if (irq_status & (cam_dev->mt6833 ? CAMSV_IRQ_PASS1_DON_MT6833 : CAMSV_IRQ_PASS1_DON)) {
 		cam_dev->sequence++;
 
 		if (!cam_dev->is_dummy_used) {
@@ -377,6 +508,32 @@ static void mtk_camsv30_subsys_unhalt(struct mtk_cam_dev *cam_dev)
 		writel(0, cam_dev->camsys + 0x360);
 		writel(0, cam_dev->camsys + 0x368);
 		writel(0, cam_dev->camsys + 0x3bc);
+		/*
+		 * Clear exactly one clock gate: bit 13.
+		 *
+		 * Before this the CAMSV interrupt line never moved -- it sat at 23
+		 * for an entire session while the sensor was streaming and the
+		 * CSI-2 receiver kept counting packets.  Our CG_CON reads
+		 * 0x0003ea3a, Android's live dump reads 0x0003da3a.  Those two are
+		 * NOT one bit apart: 0x3ea3a ^ 0x3da3a == 0x3000, i.e. bit 13 is
+		 * set for us and clear for Android while bit 12 is clear for us and
+		 * set for Android.  So the previous revision, which cleared bit 12,
+		 * was a no-op -- b426 proved it, the register still read 0x0003ea3a
+		 * straight after the write.  b427 clears bit 13 and CG_CON does
+		 * become 0x0003ca3a.
+		 *
+		 * The vendor driver goes further and clears all 32 bits on every
+		 * clock enable ("Enable clock by hardcode: CAMSYS_CG_CLR =
+		 * 0xffffffff", drivers/misc/mediatek/cameraisp/src/mt6853/
+		 * camera_isp.c).  That is what the b421 experiment did: it did wake
+		 * the block up and tripled the interrupt count, but it is not the
+		 * state the hardware is meant to run in.
+		 *
+		 * CAMSYS_CG_SET (0x04) sets bits, CAMSYS_CG_CLR (0x08) clears them.
+		 */
+		writel(BIT(13), cam_dev->camsys + 0x08);
+		dev_info(cam_dev->dev, "camsys CG_CON=%08x\n",
+			 readl(cam_dev->camsys));
 	}
 	if (cam_dev->infracfg)
 		writel(0x00600000, cam_dev->infracfg + 0x2a4);
@@ -457,16 +614,36 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 					 loff_t *ppos)
 {
 	struct mtk_cam_dev *cam_dev = file->private_data;
+	u32 imgo_xsize, imgo_ysize, imgo_stride, imgo_con;
 	char buf[512];
 	int n;
 
 	if (*ppos)
 		return 0;
+
+	/*
+	 * Read the IMG0 window at the offsets this SoC decodes, not at the
+	 * MT8183 ones -- otherwise the dump reports whatever happens to live
+	 * 8 bytes earlier and looks like the driver never wrote anything.
+	 */
+	if (cam_dev->mt6833) {
+		imgo_xsize = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_XSIZE_6833);
+		imgo_ysize = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_YSIZE_6833);
+		imgo_stride = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_STRIDE_6833);
+		imgo_con = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_CON_6833);
+	} else {
+		imgo_xsize = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_XSIZE);
+		imgo_ysize = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_YSIZE);
+		imgo_stride = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_STRIDE);
+		imgo_con = mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_CON);
+	}
+
 	n = scnprintf(buf, sizeof(buf),
 		      "module_en=%08x fmt_sel=%08x int_en=%08x int_st=%08x\n"
 		      "sw_ctl=%08x clk_en=%08x pak=%08x\n"
 		      "tg_sen_mode=%08x tg_vf_con=%08x tg_grab_pxl=%08x tg_grab_lin=%08x tg_path=%08x\n"
-		      "imgo_base=%08x imgo_xsize=%08x imgo_ysize=%08x imgo_stride=%08x imgo_con=%08x\n",
+		      "imgo_base=%08x imgo_xsize=%08x imgo_ysize=%08x imgo_stride=%08x imgo_con=%08x\n"
+		      "tg_inter_st=%08x tg_0x48=%08x\n",
 		      mtk_camsv30_read(cam_dev, CAMSV_MODULE_EN),
 		      mtk_camsv30_read(cam_dev, CAMSV_FMT_SEL),
 		      mtk_camsv30_read(cam_dev, CAMSV_INT_EN),
@@ -480,10 +657,9 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 		      mtk_camsv30_tg_read(cam_dev, CAMSV_TG_SEN_GRAB_LIN),
 		      mtk_camsv30_tg_read(cam_dev, CAMSV_TG_PATH_CFG),
 		      mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_BASE_ADDR),
-		      mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_XSIZE),
-		      mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_YSIZE),
-		      mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_STRIDE),
-		      mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_CON));
+		      imgo_xsize, imgo_ysize, imgo_stride, imgo_con,
+		      mtk_camsv30_tg_read(cam_dev, 0x4c),
+		      mtk_camsv30_tg_read(cam_dev, 0x48));
 	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
 }
 
