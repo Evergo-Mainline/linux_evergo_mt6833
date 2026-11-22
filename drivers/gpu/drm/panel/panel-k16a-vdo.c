@@ -127,6 +127,19 @@ static const struct drm_display_mode k16a_36_mode_90 = {
 	.vtotal = 2474,
 };
 
+/*
+ * evergo: the CSOT module is driven with the same 90 Hz blanking split as the
+ * Tianma one, VSA 4 / VBP 16, because that is the split 8bbf1230c actually
+ * verified on hardware ("display comes up at 1080x2400@90 and stays lit").
+ * The vendor table in the 42_02_0b directory asks for VSA 8 / VBP 12 and
+ * 5da8a8d wired that in, but whether this panel really wants 8/12 has never
+ * been measured.
+ *
+ * (An earlier revision of this comment blamed 8/12 for the OVL frame-done
+ * blackout.  That was wrong: the cause was the MM SMI common being powered
+ * down at camera probe time, and *both* splits failed identically while that
+ * bug was present.  Changing the split is a job for a scope on the DSI lanes.)
+ */
 static const struct drm_display_mode k16a_42_mode_90 = {
 	.clock = 303708,
 	.hdisplay = 1080,
@@ -135,7 +148,7 @@ static const struct drm_display_mode k16a_42_mode_90 = {
 	.htotal = 1364,
 	.vdisplay = 2400,
 	.vsync_start = 2454,
-	.vsync_end = 2462,
+	.vsync_end = 2458,
 	.vtotal = 2474,
 };
 
@@ -396,6 +409,16 @@ static const struct drm_panel_funcs k16a_panel_funcs = {
 	.get_modes = k16a_get_modes,
 };
 
+/*
+ * b517: on.  The SMI-common regression (b508..b513) was what actually killed
+ * the pipeline -- both descriptors failed identically while the MM SMI clocks
+ * were being gated at camera probe time, so b513's "Tianma also fails" result
+ * said nothing about the panel.  With that fixed (b516) this unit runs the
+ * descriptor LK actually probed for it, which is what carries the right DCS
+ * init sequence.  Set to false to fall back to the DTS compatible (Tianma).
+ */
+static bool k16a_trust_lk_lcm = true;
+
 static int k16a_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -421,16 +444,28 @@ static int k16a_probe(struct mipi_dsi_device *dsi)
 	 * evergo_lcm(), so trust that over the compatible.  The two modules need
 	 * different DCS init sequences and different vertical sync splits, so
 	 * getting this wrong is not cosmetic.
+	 *
+	 * b513: off.  Every configuration that was actually verified on hardware
+	 * -- 8bbf1230c (90 Hz timing), f69958615 (frame-done pipeline) and the
+	 * distro builder's pinned 9b8da3d2 -- had no such override and simply
+	 * used the DTS compatible.  5da8a8d added it afterwards and was never
+	 * verified, and with it enabled this unit shows solid colour blocks or a
+	 * dead pipeline while the OVL frame-done stream stops after ~18
+	 * interrupts.  Turn it back on once the CSOT descriptor is known to keep
+	 * the pipeline alive; the DCS sequences and the sync split differ between
+	 * the two modules, so this is a real A/B, not a cosmetic one.
 	 */
-	switch (evergo_lcm) {
-	case EVERGO_LCM_TIANMA:
-		ctx->desc = &k16a_36_desc;
-		break;
-	case EVERGO_LCM_CSOT:
-		ctx->desc = &k16a_42_desc;
-		break;
-	default:
-		break;
+	if (k16a_trust_lk_lcm) {
+		switch (evergo_lcm) {
+		case EVERGO_LCM_TIANMA:
+			ctx->desc = &k16a_36_desc;
+			break;
+		case EVERGO_LCM_CSOT:
+			ctx->desc = &k16a_42_desc;
+			break;
+		default:
+			break;
+		}
 	}
 
 	if (ctx->desc != from_dt)
