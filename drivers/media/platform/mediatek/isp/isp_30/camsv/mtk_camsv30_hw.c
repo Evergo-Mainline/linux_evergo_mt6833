@@ -7,11 +7,13 @@
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/iopoll.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/sprintf.h>
 
 #include "mtk_camsv.h"
 #include "mtk_camsv30_regs.h"
@@ -80,6 +82,31 @@ static void fmt_to_sparams(u32 mbus_fmt, struct mtk_cam_sparams *sparams)
 		break;
 	}
 }
+
+/*
+ * Runtime IMGO window override.
+ *
+ * The one piece of this driver that was reverse engineered rather than read
+ * out of a vendor header is the IMG0 window layout inside the bank, and the
+ * per-line byte count of the stream that actually arrives is not settled
+ * either: 8159 is what an unpacked 16-bit container implies for 4080 pixels,
+ * while a packed RAW10 line is 5100 bytes.  Every attempt at those numbers
+ * used to cost a rebuild and a reflash; with these it costs an echo to
+ * /sys/kernel/debug/mtk-camsv/win.
+ *
+ * When xsize is non-zero all four values are used verbatim, otherwise the
+ * window is computed from the negotiated format.
+ */
+static u32 mtk6833_win_xsize;
+static u32 mtk6833_win_ysize;
+static u32 mtk6833_win_stride;
+static u32 mtk6833_win_con;
+
+/* Activity counters, printed by the regs file. */
+static u32 mtk6833_irq_n;
+static u32 mtk6833_don_n;
+static u32 mtk6833_last_st;
+static u32 mtk6833_last_inter_st;
 
 static u32 mtk_camsv30_read(struct mtk_cam_dev *priv, u32 reg)
 {
@@ -304,6 +331,25 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 		mtk_camsv30_img0_write(cam_dev, 0x028, 0x80550045);
 		mtk_camsv30_img0_write(cam_dev, 0x02c, 0x80300020);
 		mtk_camsv30_write(cam_dev, 0xa00, 0x0); /* FBC reset */
+		/*
+		 * Last word on the IMGO window: whatever the debugfs knob asked
+		 * for, applied after every write the vendor sequence makes so
+		 * nothing below can undo it.
+		 */
+		if (mtk6833_win_xsize) {
+			mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833,
+					       mtk6833_win_xsize);
+			mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_YSIZE_6833,
+					       mtk6833_win_ysize);
+			mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_STRIDE_6833,
+					       mtk6833_win_stride);
+			mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_CON_6833,
+					       mtk6833_win_con);
+			dev_info(cam_dev->dev,
+				 "IMGO window overridden: xsize=%08x ysize=%08x stride=%08x con=%08x\n",
+				 mtk6833_win_xsize, mtk6833_win_ysize,
+				 mtk6833_win_stride, mtk6833_win_con);
+		}
 		/* enable clocks: TG/QBN/PAK/IMGO DP clocks */
 		mtk_camsv30_write(cam_dev, CAMSV_CLK_EN, 0x8007);
 		/* TG enable, then IMGO enable */
@@ -389,12 +435,21 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 	spin_lock_irqsave(&cam_dev->irqlock, flags);
 
 	irq_status = mtk_camsv30_read(cam_dev, CAMSV_INT_STATUS);
+	mtk6833_irq_n++;
+	mtk6833_last_st = irq_status;
+	mtk6833_last_inter_st = mtk_camsv30_tg_read(cam_dev, 0x04c);
+	if (irq_status & (cam_dev->mt6833 ? CAMSV_IRQ_PASS1_DON_MT6833 :
+			  CAMSV_IRQ_PASS1_DON))
+		mtk6833_don_n++;
 	{
 		static u32 dbg_last;
 		static int dbg_n;
 		if (dbg_n < 40 && irq_status && irq_status != dbg_last) {
-			dev_info(cam_dev->dev, "irq status=%08x seq=%u\n",
-				 irq_status, cam_dev->sequence);
+			dev_info(cam_dev->dev,
+				 "irq status=%08x tg_inter_st=%08x seq=%u\n",
+				 irq_status,
+				 mtk_camsv30_tg_read(cam_dev, 0x04c), /* TG_INTER_ST */
+				 cam_dev->sequence);
 			dbg_last = irq_status;
 			dbg_n++;
 		}
@@ -615,7 +670,7 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 {
 	struct mtk_cam_dev *cam_dev = file->private_data;
 	u32 imgo_xsize, imgo_ysize, imgo_stride, imgo_con;
-	char buf[512];
+	char buf[768];
 	int n;
 
 	if (*ppos)
@@ -643,7 +698,9 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 		      "sw_ctl=%08x clk_en=%08x pak=%08x\n"
 		      "tg_sen_mode=%08x tg_vf_con=%08x tg_grab_pxl=%08x tg_grab_lin=%08x tg_path=%08x\n"
 		      "imgo_base=%08x imgo_xsize=%08x imgo_ysize=%08x imgo_stride=%08x imgo_con=%08x\n"
-		      "tg_inter_st=%08x tg_0x48=%08x\n",
+		      "tg_inter_st=%08x tg_0x48=%08x\n"
+		      "irqs=%u don=%u last_st=%08x last_inter_st=%08x\n"
+		      "win=%x,%x,%x,%x (all zero = computed)\n",
 		      mtk_camsv30_read(cam_dev, CAMSV_MODULE_EN),
 		      mtk_camsv30_read(cam_dev, CAMSV_FMT_SEL),
 		      mtk_camsv30_read(cam_dev, CAMSV_INT_EN),
@@ -659,7 +716,11 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 		      mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_BASE_ADDR),
 		      imgo_xsize, imgo_ysize, imgo_stride, imgo_con,
 		      mtk_camsv30_tg_read(cam_dev, 0x4c),
-		      mtk_camsv30_tg_read(cam_dev, 0x48));
+		      mtk_camsv30_tg_read(cam_dev, 0x48),
+		      mtk6833_irq_n, mtk6833_don_n, mtk6833_last_st,
+		      mtk6833_last_inter_st,
+		      mtk6833_win_xsize, mtk6833_win_ysize,
+		      mtk6833_win_stride, mtk6833_win_con);
 	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
 }
 
@@ -667,6 +728,83 @@ static const struct file_operations mtk_camsv30_dbg_regs_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.read = mtk_camsv30_dbg_regs_read,
+	.llseek = default_llseek,
+};
+
+static ssize_t mtk_camsv30_dbg_win_write(struct file *file,
+					 const char __user *ubuf, size_t count,
+					 loff_t *ppos)
+{
+	char buf[96];
+	u32 x, y, st, c;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%x %x %x %x", &x, &y, &st, &c) != 4)
+		return -EINVAL;
+
+	mtk6833_win_xsize = x;
+	mtk6833_win_ysize = y;
+	mtk6833_win_stride = st;
+	mtk6833_win_con = c;
+	return count;
+}
+
+static const struct file_operations mtk_camsv30_dbg_win_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mtk_camsv30_dbg_win_write,
+	.llseek = default_llseek,
+};
+
+/*
+ * Raw register write, offset relative to the CAMSV base (0x000..0xffc).
+ *
+ * Most of the MT6833 values this driver writes were carried over from older
+ * SoCs, and the only way to find out which of them actually matter is to try
+ * something else on a live stream.  Cycling a kernel build through the phone
+ * for every candidate is far too slow, so this lets a suspect value be
+ * corrected from userspace and judged in the same boot:
+ *
+ *   echo "140 1430" > /sys/kernel/debug/mtk-camsv/poke   # TG_PATH_CFG
+ *
+ * Offsets are the absolute ones ``evcam peek``/the vendor's cam_regs.h use,
+ * i.e. regs (which is base + 0x10) minus 0x10.
+ */
+static ssize_t mtk_camsv30_dbg_poke_write(struct file *file,
+					  const char __user *ubuf, size_t count,
+					  loff_t *ppos)
+{
+	struct mtk_cam_dev *cam_dev = file->private_data;
+	void __iomem *base = (char __iomem *)cam_dev->regs - 0x10;
+	char buf[96];
+	u32 off, val;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%x %x", &off, &val) != 2)
+		return -EINVAL;
+	if (off > 0xffc || (off & 3))
+		return -EINVAL;
+
+	writel(val, base + off);
+	dev_info(cam_dev->dev, "poke %03x = %08x (read %08x)\n",
+		 off, val, readl(base + off));
+	return count;
+}
+
+static const struct file_operations mtk_camsv30_dbg_poke_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mtk_camsv30_dbg_poke_write,
 	.llseek = default_llseek,
 };
 
@@ -775,6 +913,10 @@ static int mtk_camsv30_probe(struct platform_device *pdev)
 
 		debugfs_create_file("regs", 0400, dir, cam_dev,
 				    &mtk_camsv30_dbg_regs_fops);
+		debugfs_create_file("win", 0200, dir, cam_dev,
+				    &mtk_camsv30_dbg_win_fops);
+		debugfs_create_file("poke", 0200, dir, cam_dev,
+				    &mtk_camsv30_dbg_poke_fops);
 	}
 	return ret;
 }
