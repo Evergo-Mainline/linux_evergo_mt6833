@@ -216,22 +216,34 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 	mtk_camsv30_tg_write(cam_dev, CAMSV_TG_PATH_CFG, 0x0U);
 
 	/*
-	 * MT6833: do NOT trigger an IMGO reset here.
+	 * CAMSV soft reset.
 	 *
-	 * The vendor stack resets CAMSV on close, never on stream-on, and its
-	 * live dump taken with the camera previewing reads SW_CTL = 0x0 -- the
-	 * untouched reset value.  We were triggering IMGO_RST_TRIG from this
-	 * path, and once triggered the block never came back out: SW_CTL stuck
-	 * at 0x2 (IMGO_RST_ST) through the whole session, writing 0 through
-	 * debugfs did not hold, and the DMA consequently never ran.  With the
-	 * reset in place every register below could be programmed correctly and
-	 * still produce don=0, which is exactly the symptom we kept chasing.
+	 * MT6853/MT6833 use a different order from the generic block: trigger
+	 * IMGO_RST_TRIG first, poll IMGO_RST_ST, then SW_RST, then clear.
+	 * Vendor ISP_Reset() in cameraisp/src/mt6853/camera_isp.c does exactly
+	 *   0x1  ->  poll (SW_CTL & 0x3) == 0x3  ->  0x4  ->  0x0
 	 *
-	 * Clearing SW_CTL is enough: it drops IMGO_RST_TRIG if anything left it
-	 * set, and leaves the block in the state the vendor drives it from.
+	 * This path used to run the *generic* order here (SW_RST first) and
+	 * then "never came back out": SW_CTL stuck at 0x2 for the rest of the
+	 * session, which read as a property of the trigger.  It is a property
+	 * of the order -- the generic sequence wedges this block.  Follow the
+	 * vendor order instead, and keep the poll bounded because the vendor's
+	 * own loop is infinite.
 	 */
 	if (cam_dev->mt6833) {
+		unsigned int poll = 0;
+
+		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL_6833,
+				  CAMSV_IMGO_RST_TRIG);
+		while ((mtk_camsv30_read(cam_dev, CAMSV_SW_CTL_6833) & 0x3) != 0x3 &&
+		       poll++ < 1000)
+			;
+		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL_6833, CAMSV_SW_RST);
 		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL_6833, 0x0U);
+		if (poll >= 1000)
+			dev_warn(cam_dev->dev,
+				 "CAMSV IMGO reset never reported done (SW_CTL=%08x)\n",
+				 mtk_camsv30_read(cam_dev, CAMSV_SW_CTL_6833));
 	} else {
 		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, CAMSV_SW_RST);
 		mtk_camsv30_write(cam_dev, CAMSV_SW_CTL, 0x0U);
