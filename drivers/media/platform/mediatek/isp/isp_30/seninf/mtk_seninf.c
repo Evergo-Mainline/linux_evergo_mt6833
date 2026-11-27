@@ -911,13 +911,49 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	       ifb + MT6833_CSI2_BLOCK + 0xe0);
 	writel(readl(ifb + 0x0200) | 0x1, ifb + 0x0200);
 
-	/* SENINF MUX: enable, source = MIPI sensor group 0, pix mode 2. */
-	writel(0x00000001, mux->base + MT6833_MUX_CTRL);
-	writel(0x001f0208, mux->base + MT6833_MUX_CTRL_1);
-	writel(0x80000000, mux->base + 0x10);
-	writel(0x01fd0000, mux->base + 0x28);
-	writel(0x0c000ff0, mux->base + 0x20);
-	writel(0x0c000ff0, mux->base + 0x30);
+	/*
+	 * SENINF MUX: enable, source = MIPI sensor group 0, pix mode 2.
+	 *
+	 * These are *absolute* offsets from the SENINF base, matching the
+	 * golden table.  The four window/threshold writes used to be written
+	 * as "mux->base + 0x10 / 0x20 / 0x28 / 0x30", i.e. without the 0xd00
+	 * block offset -- for mux 0 that lands on the TOP MUX control
+	 * (0x0010 = 0x03020202), the CSI2 region and the timer at 0x0028,
+	 * clobbering the routing that the golden table had just set up.
+	 *
+	 * Every write is read back because a previous session showed
+	 * 0xd00/0xd04 holding values that neither the golden table nor this
+	 * function had written; this log says where they actually went.
+	 */
+	{
+		static const struct {
+			u32 off;
+			u32 val;
+		} mt6833_mux_regs[] = {
+			{ MT6833_MUX_CTRL,   0x00000001 },	/* enable */
+			{ MT6833_MUX_CTRL_1, 0x001f0208 },	/* src/sel */
+			{ 0x0d10,	     0x80000000 },
+			{ 0x0d20,	     0x0c000ff0 },	/* w/h */
+			{ 0x0d28,	     0x01fd0000 },
+			{ 0x0d30,	     0x0c000ff0 },
+		};
+		unsigned int mi;
+
+		dev_info(priv->dev,
+			 "mt6833 mux cfg: mux_id=%u base_off=%#lx privbase=%p muxbase=%p\n",
+			 mux->mux_id,
+			 (unsigned long)(mux->base - priv->base),
+			 priv->base, mux->base);
+
+		for (mi = 0; mi < ARRAY_SIZE(mt6833_mux_regs); mi++) {
+			writel(mt6833_mux_regs[mi].val,
+			       priv->base + mt6833_mux_regs[mi].off);
+			dev_info(priv->dev, "  mux[%#05x] <= %#010x reads %#010x\n",
+				 mt6833_mux_regs[mi].off,
+				 mt6833_mux_regs[mi].val,
+				 readl(priv->base + mt6833_mux_regs[mi].off));
+		}
+	}
 
 	/* TOP mux: mux0/1/2 listen to intf 2 (golden 0x03020202). */
 	writel(0x03020202, priv->base + MT6833_TOP_MUX_CTRL);
