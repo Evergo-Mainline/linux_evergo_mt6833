@@ -2899,7 +2899,7 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 	int Ret = 0;
 	void __iomem *regBase;
 	struct ISP_REG_STRUCT *pReg = NULL;
-	struct ISP_REG_STRUCT reg;
+	struct ISP_REG_STRUCT *pRegBase = NULL;
 
 	if ((pRegIo->pData == NULL) ||
 			(pRegIo->Count == 0) ||
@@ -2913,6 +2913,7 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 
 	pReg = kmalloc((pRegIo->Count) *
 		sizeof(struct ISP_REG_STRUCT), GFP_ATOMIC);
+	pRegBase = pReg;
 
 	if (pReg == NULL) {
 		LOG_NOTICE(
@@ -2986,34 +2987,32 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 	spin_unlock(&(IspInfo.SpinLockClock));
 
 	for (i = 0; i < pRegIo->Count; i++) {
-		if (get_user(reg.Addr, (unsigned int *)&pReg->Addr) != 0) {
-			LOG_NOTICE("get_user failed\n");
-			Ret = -EFAULT;
-			goto EXIT;
-		}
-
-		if ((regBase + reg.Addr) < (regBase + ispRange)) {
-			reg.Val = ISP_RD32(regBase + reg.Addr);
+		/*
+		 * pReg is a kernel copy, so it must not be touched with
+		 * get_user()/put_user(): access_ok() rejects it outright and
+		 * every read comes back -EFAULT. Use it directly and copy the
+		 * results out once at the end.
+		 */
+		if ((regBase + pReg->Addr) < (regBase + ispRange)) {
+			pReg->Val = ISP_RD32(regBase + pReg->Addr);
 		} else {
 			LOG_NOTICE("Wrong address(0x%lx)\n",
-				   (unsigned long)(regBase + reg.Addr));
-
-			reg.Val = 0;
-		}
-
-		if (put_user(reg.Val,
-			(unsigned int *)&(pRegIo->pData->Val)) != 0) {
-			LOG_NOTICE("put_user failed\n");
-			Ret = -EFAULT;
-			goto EXIT;
+				   (unsigned long)(regBase + pReg->Addr));
+			pReg->Val = 0;
 		}
 		pReg++;
-		/* */
+	}
+
+	if (copy_to_user((void __user *)pRegIo->pData, pRegBase,
+			sizeof(struct ISP_REG_STRUCT) * pRegIo->Count) != 0) {
+		LOG_NOTICE("copy_to_user failed\n");
+		Ret = -EFAULT;
 	}
 /* */
 EXIT:
-	if (pReg != NULL) {
-		kfree(pReg);
+	if (pRegBase != NULL) {
+		kfree(pRegBase);
+		pRegBase = NULL;
 		pReg = NULL;
 	}
 
