@@ -1771,3 +1771,87 @@ Nothing here is blocking, but each is a real question:
   `Documentation/driver-api/media/mediatek-mt6833-camera.rst`
 - Serial console: COM24, USB ID `0525:a4a7`. Close TeraTerm before running the
   capture scripts or you get 0-byte logs that look like a dead device.
+
+## 8i. ISP6S's own register bit definitions, and the definitive CQ verdict
+
+The reference tree `SantiPT007/kernel_xiaomi_mt6833`, branch `camellia-6.6`,
+carries MTK's ISP6S driver at
+`kernel_device_modules-6.6/drivers/misc/mediatek/cameraisp/src/isp_6s/`.
+That is **our** ISP generation (mt6853/mt6833), so `inc/cam_regs.h` there is
+an authoritative bit layout for the registers we have been poking blindly.
+
+```c
+union CAMCQ_CQ_CTL_ {          /* 0x1A030210 */
+        unsigned int CAMCQ_CQ_EN         :  1;  /*  0.. 0 */
+        unsigned int rsv_1               :  3;
+        unsigned int CAMCQ_CQ_MODE       :  2;  /*  4.. 5 */
+        unsigned int rsv_6               :  2;
+        unsigned int CAMCQ_CQ_DONE_SEL   :  1;  /*  8.. 8 */
+};
+union CAMCTL_START_ {          /* 0x1A030074 */
+        unsigned int CQ_THR0_START       :  1;  /*  0.. 0 */
+        ...                                     /*  .. THR24 */
+};
+union CAMCTL_INT6_STATUS_ {    /* 0x1A030154 */
+        unsigned int CQ_THR0_DONE_ST     :  1;  /*  0.. 0 */
+        ...
+};
+```
+
+Decoding what the vendor writes and what section 8f captured:
+
+| reg | value | meaning |
+|---|---|---|
+| `0x210` | `0x10` | `EN=0`, `MODE=1` (immediate) |
+| `0x210` | `0x21` | `EN=1`, `MODE=2` (continuous) |
+| `0x200` | `0x12` | `EN=1`, bit4 = DB_EN |
+| `0x200` | `0x112` | `EN=1`, DB_EN, bit8 = DB_LOAD_MODE |
+| `0x054` | `0x00360075` | ... bit4 CAMCTL_DB_EN, bit5 DB_LOAD_FORCE |
+
+### The one indicator we had never read
+
+`0x154` `CAMCTL_INT6_STATUS`, bit0 `CQ_THR0_DONE_ST` — the raw status, which
+sets whether or not the interrupt is enabled. b523 with a live stream
+(`CTL_EN=0x0516ffef`) and the full MTK start sequence from 8h:
+
+```
+0150 00000000     INT6_EN      = 0
+0154 00000000     INT6_STATUS  = 0   <-- CQ_THR0_DONE_ST never sets
+0158 00000000     INT6_STATUSX = 0
+40ac 00000000     CQ frame counter = 0
+00c8 00000000     CQ-maintained state block = 0
+```
+
+`0x154` stays 0 no matter what we do. **The CQ thread has never completed a
+single frame on this tree.** That is now a single-bit, unambiguous verdict, not
+an inference from missing side effects.
+
+The 6.6 driver does `ISP_WR32(CAM_REG_CTL_RAW_INT6_EN, 0xFFFFFFFF)`, so INT6
+enable is not the gate either (a status bit sets regardless of its enable); and
+the vendor's own 4.14 snapshot had `0x150 = 0` while its CQ demonstrably ran,
+which agrees.
+
+### Why SantiPT007 works and we do not
+
+Every camera fix in that repo is buffer plumbing for MTK's Android userspace:
+
+- `7850ba07` maps img/cam larb ports 9, 11, 13-20 into the CAM/MDP IOMMU
+  domain (they defaulted to vdec and P1 DMA faulted) — same class of bug as our
+  larb16 work, but reached from the vendor stack.
+- `6e7ebb9e` restores `ENABLE_KEEP_ION_HANDLE` semantics with dma-buf refs,
+  because 6.6 compiled the keep-handle code out and every frame's buffers
+  failed the ioctl.
+- `dea721a2` / `3e401f6a` map CCU buffers into the 0x2_4000_0000 CCU DDR window
+  and remap pseudo-larbs 22/23, without which **the CCU asserts and AE never
+  runs**.
+- `7850ba07` also restores the 4.14 `CcuMemInfo` layout and skips the firmware
+  signature check for Xiaomi's unsigned `lib3a.ccu`.
+
+So their camera is the **complete vendor camera stack** — `imgsensor`
+(ISP6S_MON), `camera_isp` (ISP6S), `ccu`, driven by the **vendor 3A HAL on
+stock Android userspace** — running on a 6.6 kernel. They never wrote a
+mainline V4L2 camera driver, and therefore never had to start a CQ from kernel
+space. MTK's own kernel code, 4.14 and 6.6 alike, only ever *reads* `CQ_EN`
+(for dumps) or toggles `CAMCQ_CQ_MODE` on a thread that userspace already
+enabled. **Nobody starts the CQ from the kernel — it is a userspace
+responsibility.** That is the wall, and it is architectural, not a bug.
