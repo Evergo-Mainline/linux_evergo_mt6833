@@ -1206,6 +1206,74 @@ poke the `0x0c8-0x0dc` block, and 8f established that those are per-frame values
 maintained by the CQ engine, not static enables. Writing them by any master
 would not start anything. The CQ engine has to run, and it does not.
 
+## 8h. MTK's own `camsys` module — the reference implementation, and it still does not start
+
+`SantiPT007/kernel_xiaomi_mt6833` (branch `camellia-6.6`) is a 6.6 vendor tree
+that carries `vendor/mediatek/kernel_modules/mtkcam/camsys/`. That is MTK's
+CQ/ISP camera kernel module, which the 4.14 drop this port is based on does not
+contain. It is the closest thing to a reference for how the CQ engine is
+supposed to be driven, and it was not consulted until late.
+
+It only has `isp7_1`, `isp7s`, `isp7sp` and `isp8` — no ISP 3.0 — so it can not
+be transplanted. But the register map is isomorphic to ours with a constant
+delta, and the programming sequence is generation-independent:
+
+| ISP 7s (`mtk_cam-raw_regs.h`) | evergo / ISP 3.0 | delta |
+| --- | --- | --- |
+| `REG_CAMCQ_CQ_EN` 0x400 | 0x200 | -0x200 |
+| `REG_CAMCQ_CQ_THR0_CTL` 0x410 | 0x210 | -0x200 |
+| `REG_CAMCQ_CQ_THR0_BASEADDR` 0x414 | 0x214 | -0x200 |
+| `REG_CAMCQ_CQ_THR0_DESC_SIZE` 0x41C | 0x218 | -0x200 |
+| `REG_CAMCTL_START` 0xB0 | 0x074 | — |
+| `REG_CAMCTL_MISC` 0x60 | 0x054 | — |
+
+Bit definitions (`mtk_cam-mraw-regs.h`, `mtk_cam-raw_regs.h`):
+
+```
+CQ_DB_EN               BIT(4)   CQ_EN
+CQ_DB_LOAD_MODE        BIT(8)   CQ_EN
+CQ_THR0_EN             BIT(0)   CQ_THR0_CTL
+CQ_THR0_MODE_IMMEDIATE BIT(4)   CQ_THR0_CTL
+CQ_THR0_MODE_CONTINUOUS BIT(5)  CQ_THR0_CTL
+CAMCTL_DB_EN           BIT(4)   CTL_MISC
+CAMCTL_DB_LOAD_FORCE   BIT(5)   CTL_MISC
+CAMCTL_CQ_THR0_START   BIT(0)   CTL_START
+```
+
+With those it is possible to decode, exactly, what the vendor stack does:
+
+```
+0x200: 0x12  -> 0x112      CQ_DB_EN, then CQ_DB_EN | CQ_DB_LOAD_MODE
+0x210: 0x10  -> 0x21       CQ_THR0_MODE_IMMEDIATE, then CQ_THR0_EN | MODE_CONTINUOUS
+0x054: 0x00360075          CAMCTL_DB_EN | CAMCTL_DB_LOAD_FORCE
+```
+
+**and `apply_cq()` shows the per-frame submission:**
+
+```c
+writel(dmaaddr_lsb(main), base + REG_CAMCQ_CQ_THR0_BASEADDR);
+writel(dmaaddr_msb(main), base + REG_CAMCQ_CQ_THR0_BASEADDR_MSB);
+writel(cq_size,           base + REG_CAMCQ_CQ_THR0_DESC_SIZE);
+writel(FBIT(CAMCTL_CQ_THR0_START), base + REG_CAMCTL_START);
+```
+
+**`0x074` *is* the CQ start after all.** Section 8f concluded it was never used,
+but that conclusion came from the CQ descriptor recording, and a descriptor can
+not trigger its own engine — the write has to come over APB. It simply was not
+in the recording because the recording only captures CQ payload.
+
+Reproducing all of it on b523 — base, size, staged `CQ_EN`/`CQ_THR0_CTL`,
+`0x074 = CQ_THR0_START` and the `CTL_MISC` double-buffer toggle, with the
+vendor's 275 descriptors in the ring and a live stream — still leaves `cqcnt` at
+zero, `0x0c8..0x0dc` at zero, and `CTL_EN` at our own value rather than the
+`0x00100401` the descriptor would have written. **MTK's own published sequence
+does not start the engine on this tree either.**
+
+That is the strongest form the negative result can take: it is no longer "we
+do not know how to program it". The remaining possibilities are that ISP 3.0
+differs from ISP 7s in a way this delta cannot express, or that the engine needs
+something the non-secure world cannot provide.
+
 **Known nuisance:** running `grep` directly on
 `/sys/kernel/debug/mtk-seninf/dump` prints the matching lines and then dieswith `Segmentation fault`. The dump is text, so slicing it with
 `dd bs=256 skip=N` does *not* map to register offsets either (each line is
