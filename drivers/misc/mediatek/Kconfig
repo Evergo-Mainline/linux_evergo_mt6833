@@ -11,3 +11,9 @@ menu "MediaTek connectivity"
 source "drivers/misc/mediatek/connectivity/Kconfig"
 
 endmenu
+
+menu "MediaTek camera ISP"
+
+source "drivers/misc/mediatek/cameraisp/Kconfig"
+
+endmenu

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# MediaTek ISP6S camera ISP (mt6853/mt6833).
+#
+# This is the vendor CAMSYS driver taken from the MT6833 6.6 release. It owns
+# the CAM_A/B/C raw blocks, the CAMCQ command-queue threads and the CAMSV
+# front-ends, and it is the only code MTK ships that speaks the ioctl ABI the
+# camera HAL uses to arm a CQ thread.
+
+config MTK_CAMERA_ISP_RAW_SUPPORT
+	bool "MediaTek ISP6S camera ISP support"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	help
+	  Vendor CAMSYS driver for the MediaTek ISP6S generation, as used on
+	  MT6853 and MT6833. It registers the camera-isp character device and
+	  services the ISP_* ioctl ABI from the camera HAL.
+
+	  Note that unlike the mainline V4L2 ISP driver, this one does not
+	  expose a video node: userspace programs the command queue and the
+	  DMA engines itself and only asks this driver for power, clocks and
+	  interrupts.
+
+	  Say M unless you are bringing up a camera on an ISP6S SoC.
