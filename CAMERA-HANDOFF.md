@@ -1855,3 +1855,48 @@ space. MTK's own kernel code, 4.14 and 6.6 alike, only ever *reads* `CQ_EN`
 (for dumps) or toggles `CAMCQ_CQ_MODE` on a thread that userspace already
 enabled. **Nobody starts the CQ from the kernel — it is a userspace
 responsibility.** That is the wall, and it is architectural, not a bug.
+
+## 8j. Second pass on the CQ start (b523): everything now eliminated
+
+Chasing "why does CTL_START not latch", each of these was measured on the
+device with a live stream, not inferred:
+
+| Check | Result |
+|---|---|
+| `0x074` START latches | **No.** `poke 00074 = 00000001 (read 00000000)`, both with and without a preceding write of 0. |
+| `0x078` `CTL_START_ST` | always 0 — the engine never acknowledges a start request. |
+| `0x154` `CQ_THR0_DONE_ST` | always 0 — no thread ever completes. |
+| `0x40AC` `DMA_CQ_COUNTER` | always 0. |
+| CQ registers writable | **Yes.** `0x200=0x112`, `0x210=0x21`, `0x214=<iova>`, `0x218=0xdb8`, `0x054=0x00360075` all read back exactly. |
+| Descriptor buffer filled | **Yes.** `cqdump` → `count=275 size_bytes=2200`, first entry `1a030004 00100401`, matching the vendor init record. |
+| Descriptor address correct | **Was wrong, now fixed.** `physaddr` is `0x79560000`; earlier experiments wrote `0xfe000000`, which is not a buffer of ours at all. Retried with the real IOVA — same result. |
+| Device behind an IOMMU | **Yes.** `platform 1a030000.camraw: Adding to iommu group 0`, bound to `mtk-iommu 14016000.iommu` along with `smi-larb` 1a001000/1a002000/1a00f000/1a010000. |
+| Translation faults | **None.** `grep -aci fault` over dmesg gives 15 hits, all of them the substring "fault" inside "pinctrl ok: reset_low ... default=ok". No `mtk-iommu` fault line at all — the CQ is not failing reads, it is not issuing them. |
+| CQI read channel (0x5448-0x5498) | **Already correct**: `0x5448=0x802a0022`, `0x5458=0x80000040`, `0x545c=0x00200018`, `0x5460=0x00100008`, `0x5468=0x00400040`, and the R2 twin identical. Matches MTK's own init values exactly. |
+| MTK's own hardware diagnostic | `DBG_SET`(0xA0) / `DBG_PORT`(0xA4) / `DMA_DEBUG_SEL`(0x40B4) swept with the driver's selector list `114 115 480b..4f0b 20214 20215`, then `0x1B` (CQ thread) and `0x11B` (CQ state). **Every read is 0.** |
+
+So the ISP accepts a complete, byte-identical configuration — correct CQI
+DMA channels, correct descriptor block at a correctly IOMMU-mapped address,
+correct CQ_EN/CTL/SIZE/MISC — acknowledges every write, raises VS/SOF/TG1
+interrupts normally, and then reports nothing at all about the CQ: no start
+ack, no done, no counter, no fault, no debug state.
+
+That is not a configuration error we can find by reading registers. It is
+consistent with a hardware enable outside the ISP register file (a CAMSYS
+level gate, an SCQ/secure-mode strap, or a CQ ownership handshake) for which
+we have no documentation.
+
+### `CAM_REG_DMA_CQ_COUNTER` = 0x40AC, confirmed
+
+MTK's ISP6S header names 0x40AC `CAM_REG_DMA_CQ_COUNTER`, so the `cqcnt` knob
+has been reading the right register all along. It is not an artifact.
+
+### Also confirmed from the ISP6S header
+
+- 0x200 `CAMCQ_CQ_EN` has **no bitfield definition** in MTK's own header
+  either; the 6.6 driver only ever read-modify-writes bit20 (SCQ mode) and
+  bit28 (debug enable) on it. The vendor HAL's `0x12`/`0x112` bits 1/4/8
+  remain undocumented.
+- `CQ_THR0_CTL` 0x210, `CQ_THR0_BASEADDR` 0x214, thread stride 0x0C, so
+  0x218 is THR0's third slot and is **never written by MTK's kernel** — the
+  descriptor size is not programmed by the driver at all, only by the HAL.
