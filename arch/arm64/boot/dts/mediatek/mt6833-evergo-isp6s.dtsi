@@ -11,8 +11,9 @@
  *   - "mediatek,platform" is "mt6833" rather than "mt6853". Driver's
  *     GET_PLATFORM_ID compares the first six characters against a table and
  *     both land in the same ISP6S_V3 / 2-RAW branch.
- *   - iommu specifiers are mainline's numeric "(index in mediatek,larbs << 8)
- *     | port" form instead of the vendor M4U_PORT_L* macros.
+ *   - iommu specifiers use mainline's MTK_M4U_ID(larb, port), i.e.
+ *     ((larb << 5) | port) with the SMI larb *number*, instead of the
+ *     vendor's M4U_PORT_L* macros.
  *   - scpsys phandles are this tree's &spm with MT6833_POWER_DOMAIN_*.
  *   - clock provider labels are the mainline dtsi's camsys_main / camsys_rawa
  *     / camsys_rawb / topckgen. The clock-names strings are kept exactly as
@@ -27,6 +28,7 @@
 
 #include <dt-bindings/clock/mediatek,mt6833-clk.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/memory/mtk-memory-port.h>
 #include <dt-bindings/power/mediatek,mt6833-power.h>
 
 / {
@@ -82,18 +84,24 @@
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM_RAWA>;
 		mediatek,larb = <&smi_larb16>;
 		/*
-		 * larb16 is index 2 in &iommu's mediatek,larbs list, so its
-		 * ports are 0x200 + port. Order matches the vendor's
-		 * M4U_PORT_L16_CAM_* enumeration: imgo, rrzo, cqi, bpci,
-		 * yuvo, ufdi, rawi_r2, rawi_r3, aao, afo, flko, lesco,
-		 * crzo, ltmso, rsso, aaho, lsci.
+		 * MTK_M4U_ID(larb, port) is ((larb << 5) | port), and the larb
+		 * field is the SMI larb number, not its index in &iommu's
+		 * mediatek,larbs list. Every port of one device has to be on the
+		 * same larb unless DL_WITH_MULTI_LARB is set, so all seventeen of
+		 * these are larb 16. Port order matches the vendor's own
+		 * M4U_PORT_L16_CAM_* enumeration: imgo, rrzo, cqi, bpci, yuvo,
+		 * ufdi, rawi_r2, rawi_r3, aao, afo, flko, lesco, crzo, ltmso,
+		 * rsso, aaho, lsci.
 		 */
-		iommus = <&iommu 0x200>, <&iommu 0x201>, <&iommu 0x202>,
-			 <&iommu 0x203>, <&iommu 0x204>, <&iommu 0x205>,
-			 <&iommu 0x206>, <&iommu 0x207>, <&iommu 0x208>,
-			 <&iommu 0x209>, <&iommu 0x20a>, <&iommu 0x20b>,
-			 <&iommu 0x20c>, <&iommu 0x20d>, <&iommu 0x20e>,
-			 <&iommu 0x20f>, <&iommu 0x210>;
+		iommus = <&iommu MTK_M4U_ID(16, 0)>, <&iommu MTK_M4U_ID(16, 1)>,
+			 <&iommu MTK_M4U_ID(16, 2)>, <&iommu MTK_M4U_ID(16, 3)>,
+			 <&iommu MTK_M4U_ID(16, 4)>, <&iommu MTK_M4U_ID(16, 5)>,
+			 <&iommu MTK_M4U_ID(16, 6)>, <&iommu MTK_M4U_ID(16, 7)>,
+			 <&iommu MTK_M4U_ID(16, 8)>, <&iommu MTK_M4U_ID(16, 9)>,
+			 <&iommu MTK_M4U_ID(16, 10)>, <&iommu MTK_M4U_ID(16, 11)>,
+			 <&iommu MTK_M4U_ID(16, 12)>, <&iommu MTK_M4U_ID(16, 13)>,
+			 <&iommu MTK_M4U_ID(16, 14)>, <&iommu MTK_M4U_ID(16, 15)>,
+			 <&iommu MTK_M4U_ID(16, 16)>;
 	};
 
 	cam1_inner_legacy@1a038000 {
@@ -112,13 +120,16 @@
 		interrupts = <GIC_SPI 321 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM_RAWB>;
 		mediatek,larb = <&smi_larb17>;
-		/* larb17 is index 3, so 0x300 + port. */
-		iommus = <&iommu 0x300>, <&iommu 0x301>, <&iommu 0x302>,
-			 <&iommu 0x303>, <&iommu 0x304>, <&iommu 0x305>,
-			 <&iommu 0x306>, <&iommu 0x307>, <&iommu 0x308>,
-			 <&iommu 0x309>, <&iommu 0x30a>, <&iommu 0x30b>,
-			 <&iommu 0x30c>, <&iommu 0x30d>, <&iommu 0x30e>,
-			 <&iommu 0x30f>, <&iommu 0x310>;
+		/* larb 17, same port order as CAM_A. */
+		iommus = <&iommu MTK_M4U_ID(17, 0)>, <&iommu MTK_M4U_ID(17, 1)>,
+			 <&iommu MTK_M4U_ID(17, 2)>, <&iommu MTK_M4U_ID(17, 3)>,
+			 <&iommu MTK_M4U_ID(17, 4)>, <&iommu MTK_M4U_ID(17, 5)>,
+			 <&iommu MTK_M4U_ID(17, 6)>, <&iommu MTK_M4U_ID(17, 7)>,
+			 <&iommu MTK_M4U_ID(17, 8)>, <&iommu MTK_M4U_ID(17, 9)>,
+			 <&iommu MTK_M4U_ID(17, 10)>, <&iommu MTK_M4U_ID(17, 11)>,
+			 <&iommu MTK_M4U_ID(17, 12)>, <&iommu MTK_M4U_ID(17, 13)>,
+			 <&iommu MTK_M4U_ID(17, 14)>, <&iommu MTK_M4U_ID(17, 15)>,
+			 <&iommu MTK_M4U_ID(17, 16)>;
 	};
 
 	cam2_inner_legacy@1a058000 {

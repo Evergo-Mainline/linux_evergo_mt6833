@@ -6849,8 +6849,18 @@ static int ISP_probe(struct platform_device *pDev)
 
 	ISP_add_device_link(pDev);
 
-	/* Only register char driver in the 1st time */
-	if (atomic_read(&G_u4DevNodeCt) == 1) {
+	/*
+	 * One-time init: char driver, class, spinlocks, clocks, workqueue.
+	 *
+	 * The vendor keyed this on "the first node to probe", which works there
+	 * because every node binds in DT order. Here it does not: camisp_legacy
+	 * is the only node with power-domains and a clock list, so it defers
+	 * until scpsys and CCF are up, while the inner nodes (plain reg ranges,
+	 * nothing to resolve) bind immediately and used to win the race and then
+	 * fail the clock lookup. Tie the init to the node that actually owns the
+	 * clocks instead.
+	 */
+	if (dev_idx == ISP_CAMSYS_CONFIG_IDX) {
 		/* Register char driver */
 		Ret = ISP_RegCharDev();
 		if ((Ret)) {

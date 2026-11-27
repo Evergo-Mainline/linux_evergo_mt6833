@@ -2006,8 +2006,15 @@
 	status = "okay";
 };
 
+/*
+ * CAM_A raw is owned by the vendor ISP6S driver (cam1_legacy@1a030000, see
+ * mt6833-evergo-isp6s.dtsi), which is the only code that can arm a CAMCQ
+ * thread. The mainline driver sits on the same 0x1a030000 block and the same
+ * GIC SPI 320, so the two cannot both be enabled: whichever probes second
+ * loses request_irq with -EBUSY.
+ */
 &camraw {
-	status = "okay";
+        status = "disabled";
 };
 
 &pio {
