@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Vendor ISP6S (CAMSYS) camera nodes for MT6833.
+ *
+ * Adapted from the MT6833 6.6 release,
+ * kernel_device_modules-6.6/arch/arm64/boot/dts/mediatek/mt6853.dtsi (the
+ * vendor keeps mt6833 under the mt6853 platform name), which is the board
+ * the vendor camera HAL actually runs against.
+ *
+ * Differences from the vendor copy:
+ *   - "mediatek,platform" is "mt6833" rather than "mt6853". Driver's
+ *     GET_PLATFORM_ID compares the first six characters against a table and
+ *     both land in the same ISP6S_V3 / 2-RAW branch.
+ *   - iommu specifiers are mainline's numeric "(index in mediatek,larbs << 8)
+ *     | port" form instead of the vendor M4U_PORT_L* macros.
+ *   - scpsys phandles are this tree's &spm with MT6833_POWER_DOMAIN_*.
+ *   - clock provider labels are the mainline dtsi's camsys_main / camsys_rawa
+ *     / camsys_rawb / topckgen. The clock-names strings are kept exactly as
+ *     the vendor driver asks for them, because clock-names is just a string
+ *     array matched positionally against clocks.
+ *   - the camsv2..7_legacy nodes are deliberately left out: those addresses
+ *     belong to the mainline mtk-camsv driver in this tree, and the CAM_A raw
+ *     path does not use CAMSV.
+ *   - no dma-ranges. That property exists for the CCU's 0x2_4000_0000 remap
+ *     window; the raw path allocates inside the normal CAM IOMMU window.
+ */
+
+#include <dt-bindings/clock/mediatek,mt6833-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/mediatek,mt6833-power.h>
+
+/ {
+	camisp_legacy: camisp_legacy@1a000000 {
+		compatible = "mediatek,camisp_legacy";
+		reg = <0 0x1a000000 0 0x10000>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
+		mediatek,larbs = <&smi_larb13 &smi_larb14>;
+		mediatek,platform = "mt6833";
+
+		clocks = <&camsys_main CLK_CAM_M_CAM>,
+			 <&camsys_main CLK_CAM_M_CAMTG>,
+			 <&camsys_main CLK_CAM_M_CAMSV1>,
+			 <&camsys_main CLK_CAM_M_CAMSV2>,
+			 <&camsys_main CLK_CAM_M_CAMSV3>,
+			 <&camsys_main CLK_CAM_M_LARB13>,
+			 <&camsys_main CLK_CAM_M_LARB14>,
+			 <&camsys_main CLK_CAM_M_CCU0>,
+			 <&camsys_main CLK_CAM_M_SENINF>,
+			 <&camsys_main CLK_CAM_M_CAM2MM_GALS>,
+			 <&camsys_rawa CLK_CAM_RA_LARBX>,
+			 <&camsys_rawa CLK_CAM_RA_CAM>,
+			 <&camsys_rawa CLK_CAM_RA_CAMTG>,
+			 <&camsys_rawb CLK_CAM_RB_LARBX>,
+			 <&camsys_rawb CLK_CAM_RB_CAM>,
+			 <&camsys_rawb CLK_CAM_RB_CAMTG>,
+			 <&topckgen CLK_TOP_CCU_SEL>,
+			 <&topckgen CLK_TOP_CAMTM_SEL>;
+		clock-names = "CAMSYS_CAM_CGPDN",
+			      "CAMSYS_CAMTG_CGPDN",
+			      "CAMSYS_CAMSV1_CGPDN",
+			      "CAMSYS_CAMSV2_CGPDN",
+			      "CAMSYS_CAMSV3_CGPDN",
+			      "CAMSYS_LARB13_CGPDN",
+			      "CAMSYS_LARB14_CGPDN",
+			      "CAMSYS_CCU0_CGPDN",
+			      "CAMSYS_SENINF_CGPDN",
+			      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+			      "CAMSYS_RAWALARB16_CGPDN",
+			      "CAMSYS_RAWACAM_CGPDN",
+			      "CAMSYS_RAWATG_CGPDN",
+			      "CAMSYS_RAWBLARB17_CGPDN",
+			      "CAMSYS_RAWBCAM_CGPDN",
+			      "CAMSYS_RAWBTG_CGPDN",
+			      "TOPCKGEN_TOP_MUX_CCU",
+			      "TOPCKGEN_TOP_MUX_CAMTM";
+	};
+
+	cam1_legacy: cam1_legacy@1a030000 {
+		compatible = "mediatek,cam1_legacy";
+		reg = <0 0x1a030000 0 0x8000>;
+		interrupts = <GIC_SPI 320 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM_RAWA>;
+		mediatek,larb = <&smi_larb16>;
+		/*
+		 * larb16 is index 2 in &iommu's mediatek,larbs list, so its
+		 * ports are 0x200 + port. Order matches the vendor's
+		 * M4U_PORT_L16_CAM_* enumeration: imgo, rrzo, cqi, bpci,
+		 * yuvo, ufdi, rawi_r2, rawi_r3, aao, afo, flko, lesco,
+		 * crzo, ltmso, rsso, aaho, lsci.
+		 */
+		iommus = <&iommu 0x200>, <&iommu 0x201>, <&iommu 0x202>,
+			 <&iommu 0x203>, <&iommu 0x204>, <&iommu 0x205>,
+			 <&iommu 0x206>, <&iommu 0x207>, <&iommu 0x208>,
+			 <&iommu 0x209>, <&iommu 0x20a>, <&iommu 0x20b>,
+			 <&iommu 0x20c>, <&iommu 0x20d>, <&iommu 0x20e>,
+			 <&iommu 0x20f>, <&iommu 0x210>;
+	};
+
+	cam1_inner_legacy@1a038000 {
+		compatible = "mediatek,cam1_inner_legacy";
+		reg = <0 0x1a038000 0 0x8000>;
+	};
+
+	camsys_rawa_legacy: camsys_rawa_legacy@1a04f000 {
+		compatible = "mediatek,camsys_rawa_legacy";
+		reg = <0 0x1a04f000 0 0x1000>;
+	};
+
+	cam2_legacy: cam2_legacy@1a050000 {
+		compatible = "mediatek,cam2_legacy";
+		reg = <0 0x1a050000 0 0x8000>;
+		interrupts = <GIC_SPI 321 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM_RAWB>;
+		mediatek,larb = <&smi_larb17>;
+		/* larb17 is index 3, so 0x300 + port. */
+		iommus = <&iommu 0x300>, <&iommu 0x301>, <&iommu 0x302>,
+			 <&iommu 0x303>, <&iommu 0x304>, <&iommu 0x305>,
+			 <&iommu 0x306>, <&iommu 0x307>, <&iommu 0x308>,
+			 <&iommu 0x309>, <&iommu 0x30a>, <&iommu 0x30b>,
+			 <&iommu 0x30c>, <&iommu 0x30d>, <&iommu 0x30e>,
+			 <&iommu 0x30f>, <&iommu 0x310>;
+	};
+
+	cam2_inner_legacy@1a058000 {
+		compatible = "mediatek,cam2_inner_legacy";
+		reg = <0 0x1a058000 0 0x8000>;
+	};
+
+	camsys_rawb_legacy: camsys_rawb_legacy@1a06f000 {
+		compatible = "mediatek,camsys_rawb_legacy";
+		reg = <0 0x1a06f000 0 0x1000>;
+	};
+
+	/* CAM_C: no interrupts and no power domain on mt6833, as on the vendor
+	 * side here - it is mapped but never streamed on this SoC. */
+	cam3_legacy@1a070000 {
+		compatible = "mediatek,cam3_legacy";
+		reg = <0 0x1a070000 0 0x8000>;
+	};
+
+	cam3_inner_legacy@1a078000 {
+		compatible = "mediatek,cam3_inner_legacy";
+		reg = <0 0x1a078000 0 0x8000>;
+	};
+
+	camsys_rawc_legacy: camsys_rawc_legacy@1a08f000 {
+		compatible = "mediatek,camsys_rawc_legacy";
+		reg = <0 0x1a08f000 0 0x1000>;
+	};
+};
