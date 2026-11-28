@@ -1938,3 +1938,6 @@
 		status = "okay";
 	};
 };
+
+/* Camera: WL2866D rails, the MCLK and the S5KJN1 node. */
+#include "mt6833-evergo-camera.dtsi"
