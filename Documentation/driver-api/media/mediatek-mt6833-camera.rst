@@ -496,3 +496,76 @@ not what breaks the pipeline.  b516 still runs the Tianma descriptor because it
 displays correctly; enabling ``k16a_trust_lk_lcm`` to get the CSOT DCS init back
 is an open experiment, not a fix.
 
+
+The "MT6895 approach" and why it does not transfer
+=================================================
+
+MT6895-Mainline/linux (branch ``7.3-mt6895-xiaomi-xaga``) does not extend
+``drivers/media/platform/mediatek/`` with an ISP driver.  It imports a
+separate tree, ``drivers/media/platform/mtk-isp/``, which is MediaTek's own
+V4L2 camera stack: SENINF, CAMSYS, the CAM (ISP) block, the command queue
+engine, per-frame buffer pools and the feature (M2M/stagger/mstream) layers,
+181 files in total.  For MT6895 the platform back end is
+``mtk-isp/camsys/isp7_1/`` (86 files) with ``mtk_cam-plat-mt6895.c`` holding
+the SoC register tables.
+
+That stack is worth having because the CQ handling -- which is the blocker
+described above -- lives inside it (``mtk_cam-ctrl.c``, ``mtk_cam-raw.c``)
+rather than in a userspace HAL.
+
+It does not transfer to MT6833, though, because **MediaTek never wrote an
+ISP6S back end for mtk-isp**:
+
+* MT6895-Mainline has ``camsys/common`` + ``camsys/isp7_1`` only.
+* The MT6833 6.6 vendor tree (``SantiPT007/kernel_xiaomi_mt6833``,
+  ``camellia-6.6``) carries ``mtk-isp`` under
+  ``kernel_device_modules-6.6/``, but its platforms are ``isp7s``,
+  ``isp71`` and ``isp7sp`` -- again nothing for ISP6S.
+* MT6833 belongs to the generation where the kernel only had
+  ``camera_isp.c`` (register level ISP control) and everything above it --
+  SENINF mux, CSI-2 receiver, D-PHY, CQ descriptor scheduling -- was
+  programmed by the camera HAL from userspace through ``/dev/seninf`` and
+  ``/dev/camera-isp``.  That is also why the vendor tree contains no
+  SENINF driver at all.
+
+So "port mtk-isp to MT6833" means writing an ``isp6s`` back end: CAMSYS and
+SENINF programming, the CQ descriptor format and execution, CAM register
+tables and per-frame buffer management.  That is a re-implementation of what
+``camera_isp.c`` already does, which this tree already carries a port of
+(``drivers/misc/mediatek/cameraisp/src/isp_6s/``).  In other words the
+mtk-isp route and the ``isp_6s`` route converge on the same vendor code; the
+difference is only which framework drives it.
+
+Status of the mainline V4L2 path today
+======================================
+
+What works, measured on evergo:
+
+* ``s5kjn1`` probes, reports chip id 0x38e1, powers up in the vendor rail
+  order, streams, and its MIPI lane/PLL registers read back as programmed
+  (``lanes=0301 lane_en=1002 pll300=0006 pll306=008c``).
+* ``mtk-seninf`` binds it to SENINF port 0 and the media graph builds
+  (s5kjn1 -> 1a004000.seninf -> 1a092000.camsv -> /dev/video0).
+* The D-PHY registers match ``mt6833_phy_golden[]`` exactly.
+* The MT6833 CSI-2 register offsets in ``mtk_seninf.c`` were wrong by
+  0x2000 and are fixed; before that fix the misdirected writes also
+  clobbered the SENINF mux enable at 0xd00.
+
+What does not work: no packets reach either SENINF mux (``mux0 + 0x34`` and
+``mux1 + 0x1d34`` both stay 0, and mux1 is not even enabled).  With the
+sensor emitting and the PHY programmed, the remaining gap is in the SENINF
+side of the path, and its reference implementation is the vendor HAL, which
+is not in any tree we can read.
+
+Practical next steps, in order of cost
+======================================
+
+1. Capture a live register dump of SENINF/CSI-2/PHY from the stock Android
+   HAL while it is streaming (needs the stock ROM or a working HAL), and
+   diff it against the golden tables.  This is how the existing golden
+   tables were produced, so it is known to work -- it just needs the
+   snapshot to be taken with the sensor actually streaming, which the
+   earlier capture may not have been.
+2. Reverse the SENINF sequence out of ``libcamdrv_isp.so``.
+3. Write an ``isp6s`` back end for mtk-isp (or finish the ``isp_6s`` port)
+   and have it drive SENINF directly.
