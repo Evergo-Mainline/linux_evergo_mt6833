@@ -2066,3 +2066,95 @@ descriptor format. What is needed now is a CQ generator that emits:
 The ISP6S variant may differ in details, but the CAMCQ block is the same
 generation of hardware and the isp7_1 structure is the best reference
 available.
+
+## 8n. What MT6895-Mainline/linux actually did (read from its own commits)
+
+Repo `MT6895-Mainline/linux`, branch `7.3-mt6895-xiaomi-xaga`, a Xiaomi MT6895
+device. Cloned blobless and read every commit touching the camera paths.
+Only three commits touch `drivers/media/platform/mtk-isp`, and the first of
+them is the whole story.
+
+### `83e3e1f65336` — "xaga: bring up the MediaTek ISP7.1 camera stack"
+
+The subject line undersells it. The body lists the subsystems the camera
+needed, and it is a direct answer to why this tree cannot get a frame:
+
+- `media: mediatek:` **port the vendor camsys/imgsys stack** under
+  `drivers/media/platform/mtk-isp` - raw and MRAW capture, SENINF routing,
+  DIP/imgsys, the CQ/GCE paths, MT6895 platform data, and
+  "the pipe/feature plumbing the vendor userspace composer expects".
+  This is the vendor driver relocated, not a mainline driver written from
+  scratch.
+- `misc: mediatek:` **the vendor imgsensor framework** and the sensor
+  drivers, "so the camera HAL can enumerate, power and stream the modules".
+- `misc: mediatek:` **cam_cal EEPROM**, exposing `/dev/camera_eepromN`.
+- `rpmsg/remoteproc:` **the CCD channel** - `mtk_ccd`, the CCD rpmsg
+  transport, its shared-memory allocator, the uapi header and a CMDQ mailbox
+  stub. The commit says plainly: **"The vendor camera composer (libccd) runs
+  over this channel."**
+- `dma-buf: heaps:` MTK heap aliases (`mtk_mm`, `mtk_mm-uncached`,
+  `mtk_2d_fr_region`, `mtk_2d_fr_region-aligned`) plus `dma_heap_find()`
+  and `dma_heap_buffer_alloc_dmabuf()` for the in-kernel HCP path.
+- `iommu: mediatek:` **"Publish the identity DMA window the HAL programs
+  against"** - a 16 GB window, 4K pages, stale-TLB and timeout fixes, and the
+  memory/larb-port DT bindings the camera ports are described with.
+- `gpu: mediatek:` the GED gralloc-extra store, `/proc/ged`, "the per-buffer
+  property channel the camera HAL queries through libgralloc_extra".
+- `interconnect: mediatek:` mmqos and EMI providers for the QoS votes imgsys
+  issues.
+- `regulator:` FAN53870 and MT6368 camera rails.
+- `media: i2c:` DW9800V/DW9768 autofocus.
+
+### `afbf9b0280e5` — the composer really does build the frames
+
+"`isp_composer_create_session()` filled `msg_buf.ccd_fd` and size but left
+`msg_buf.iova` zero, so the composer had no DMA address for the frame-param
+buffer." So there is a userspace **composer** that creates sessions, owns the
+frame-parameter buffers, and needs their DMA addresses. That is where the
+command queue is assembled.
+
+### `419bf3ced0d0` — they had to patch core V4L2 for the HAL
+
+"MediaTek's camera HAL passes a media-request fd through
+`v4l2_pix_format_mplane.reserved[]` so that `mtk_cam_vidioc_s_fmt()` can arm
+a per-request format update (**SINK_FMT_UPDATE -> CAM_CMD_CONFIG**, and the
+CAMSV TG geometry through `update_fparam()`). Clearing the field, as
+`v4l_s_fmt()` does for multiplanar formats, makes every busy-path S_FMT fail
+with -EINVAL." The vendor kernel does the same thing behind
+`android_vh_clear_reserved_fmt_fields`.
+
+So even the generic V4L2 ioctl path in this tree had to be changed before the
+vendor HAL could configure a frame.
+
+### `acc91b9ef627` — the granularity of the remaining work
+
+A PDAF-on-a-shared-raw-ctx fix, with traces of seninf routes, camsv stream-on,
+CQ/state-list guards and `MTKCAM_IPI_CAMSV_MAIN_OUT` handling. Verified on
+device at 60.0 fps per path. This is the kind of detail that only comes from
+having the userspace side working first.
+
+### What this settles
+
+1. **The CQ is built in userspace and shipped to the kernel.** The kernel
+   side (`mtk_cam-ctrl.c`, `apply_cq()`) consumes "working buffers" that the
+   userspace composer filled, over the CCD/rpmsg channel. Nothing in the
+   kernel composes a command queue. That is precisely why every ring this
+   tree assembled by hand did nothing, and it agrees with section 8h's
+   observation that MTK's kernel code never starts a CQ thread.
+2. **The descriptor format is 12-byte `{u32 ctrl; u64 values_iova;}` with a
+   `0x06000000` END entry** (section 8m). Ours were 8-byte register/value
+   pairs, which the engine could never have parsed.
+3. **A working camera is not a driver port, it is an ecosystem port**: CCD
+   rpmsg, imgsensor, cam_cal, MTK dma-heap aliases, an identity IOMMU window,
+   GED gralloc-extra, mmqos, camera regulators, plus one patch to core V4L2.
+   Section 8n's list is that ecosystem.
+4. Their stack is the **vendor stack relocated into a newer tree**, driven by
+   the **vendor userspace composer**. It is not a from-scratch mainline
+   driver, and it does not avoid the HAL - it requires it.
+
+### Consequence for this tree
+
+Anything short of bringing over the composer (libccd) and the nine subsystems
+above will not produce a frame through CAMSYS. The honest options remain
+those in section 8l, with 8m's descriptor format now known for anyone who
+does try: CAMSV (no CQ at all), or the vendor userspace stack.
