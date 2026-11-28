@@ -1897,3 +1897,12 @@ config REGULATOR_QCOM_LABIBB
 	  for LCD display panel.
 
 endif
+
+config REGULATOR_WL2866D
+	tristate "ON Semi Technologies Inc. wl2866d regulator driver"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Say Y here to support the wl2866d chip.  It is the camera power
+	  management IC on the Xiaomi MT6833 board and supplies the AVDD and
+	  DVDD rails for every camera position.
