@@ -2158,3 +2158,74 @@ Anything short of bringing over the composer (libccd) and the nine subsystems
 above will not produce a frame through CAMSYS. The honest options remain
 those in section 8l, with 8m's descriptor format now known for anyone who
 does try: CAMSV (no CQ at all), or the vendor userspace stack.
+
+## 8o. The full camera commit set, from 0b53d17b (their first MT6895 commit)
+
+Browsed all 192 commits from `0b53d17b591a` ("pinctrl: mediatek: add MT6895
+pinctrl driver", 2026-08-29) to HEAD. The camera work is not only the ISP
+port - it is nine commits spread across drivers, remoteproc, leds and configs:
+
+| commit | date | subject |
+|---|---|---|
+| `83e3e1f65336` | 10-21 | `xaga: bring up the MediaTek ISP7.1 camera stack` |
+| `a67dda0b8bb4` | 10-24 | `xaga: ccd: add IOCTL_CCD_BUFFER_ALLOC for the composer` |
+| `0e95119a1dc4` | 10-24 | `xaga: imgsensor: fix i2c batch writes and GC02M1 boot timing` |
+| `afbf9b0280e5` | 10-24 | `xaga: isp: pass the message buffer iova to the CCD session` |
+| `c62caedddd93` | 10-24 | `xaga: configs: build the OV02B10 sensor` |
+| `208041989c8f` | 10-27 | `remoteproc: mtk_ccd: create /dev/mtk_ccd world-writable` |
+| `dc329029e0a7` | 10-28 | `leds: flash: add Kinetic KTD2687 flashlight for xaga` |
+| `f3e30f53b2d5` | 10-30 | `dts: mt6895: bound the GCE mailbox acquire timeout` |
+| `419bf3ced0d0` | 11-18 | `media: v4l2-ioctl: keep fmt.pix_mp.reserved[]` |
+| `acc91b9ef627` | 11-18 | `media: mtk-isp: support request-based PDAF` |
+
+plus `9437a8638965` "configs: Enable DMA heaps", which the camera depends on.
+
+### `a67dda0b8bb4` is the proof, in their own words
+
+> "The CCD uapi only had the worker READ/WRITE ioctls, so a composer running in
+> userspace had no way to obtain the shared buffer the CQ coefficient tables
+> live in. Add `IOCTL_CCD_BUFFER_ALLOC`: allocate a CCD buffer of the
+> requested size and return its iova and dma-buf fd, so **the composer can map
+> it, fill the arena the ISP reads (LSCI at +0x7ec, coefficient tables at
+> +0x9974) and point the CQ at it**."
+
+This is exactly the mechanism this tree could never reproduce. The command
+queue is pointed at a buffer that a userspace composer filled; the kernel only
+hands out the iova and a dma-buf fd. It also confirms section 8m - a CQ "entry"
+does not carry register values, it carries a `values_iova` - and the +0x7ec /
++0x9974 offsets say the arena is the ISP's coefficient / LSCI region, not the
+CAM_A register block.
+
+### `208041989c8f` says where the composer runs
+
+> "The camera pipeline runs inside the desktop session and opens the CCD
+> endpoint to answer the composer events."
+
+So on that port the composer is a normal userspace process, not something in
+the Android HAL proper. That is worth remembering: the requirement is "a
+process holding the CCD endpoint", not "Android".
+
+### Hardware quirks recorded there that we would hit too
+
+- `0e95119a1dc4`: the MT65xx i2c controller on this family **returns -ENXIO
+  for the first message of a multi-message `i2c_transfer()` batch**, so a
+  200-register GC02M1 init table died on its first write. Their fix: one
+  transfer per register and a single 20 ms retry.
+- `c62caedddd93`: the second rear sensor is either a GC02M1 or an OV02B10
+  depending on the module, and both must be built or sensor2 fails to probe.
+- `dc329029e0a7`: the KTD2687 flashlight's current field is **7 bits and
+  saturates at code 0x7f**; 377 levels is the cap because 378 overflows the
+  field and turns the torch off. The Android HAL advertises exactly 377.
+- `f3e30f53b2d5`: an unbounded GCE mailbox acquire (`0xffffffff`) lets one
+  stuck consumer wedge the whole CMDQ pipeline; they use 3000 ms.
+
+### Complete picture
+
+Sections 8m, 8n and 8o together explain, with the other project's own evidence,
+every dead end this tree hit:
+
+1. the descriptor format was wrong (8m),
+2. the CQ is composed in userspace and shipped over CCD (8n, 8o),
+3. the kernel never starts a CQ thread (8h),
+4. therefore a hand-built ring from the kernel cannot work, no matter how
+   faithfully the registers are matched (8i-8l).
