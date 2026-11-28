@@ -2229,3 +2229,89 @@ every dead end this tree hit:
 3. the kernel never starts a CQ thread (8h),
 4. therefore a hand-built ring from the kernel cannot work, no matter how
    faithfully the registers are matched (8i-8l).
+
+## 8p. The working CQ start sequence, in source
+
+Two files in the MT6895 tree give the complete answer, and both are readable.
+
+### userspace: `MT6895-Mainline/libcamera`, `pipeline/xaga/composer/cq.[ch]`
+
+Their composer is a libcamera pipeline handler, not a closed HAL blob, and it
+says in its own header that it was **reconstructed from `libccd.so`** via
+Ghidra. The emitter is 116 lines:
+
+```c
+/* one descriptor is 12 bytes; descriptors grow up, values pack down */
+hdr = (reg & 0xffff) | ((n - 1) << 16) | (flags << 27);   /* flags = reg >> 16 */
+u64 iova = bus address of the first value word;
+CQ_MAX_VALUES = 511;                       /* runs split at 511 values     */
+cq_end(): hdr = 0x06000000, then 8 zero bytes
+cq_append_pairs(): neighbouring registers (addr advancing by 4) coalesce
+```
+
+This confirms section 8m exactly, and our own generator matches it, so the
+descriptor side is settled.
+
+`pipeline/xaga/composer/` also carries `desc_table_*.h` and `sub_table_*.h`
+per resolution (720p, 960, 1440, 1736, 2610, 4K, ultra-wide, macro, front,
+and a `_first` variant of each for the first frame) - that is the actual
+register programme, in source.
+
+### kernel: `mtk_cam-raw.c`, `apply_cq()`
+
+```c
+/* main CQ */
+writel(dmaaddr_lsb(main), base + REG_CQ_THR0_BASEADDR);
+writel(dmaaddr_msb(main), base + REG_CQ_THR0_BASEADDR_MSB);
+writel(cq_size,           base + REG_CQ_THR0_DESC_SIZE);
+/* SUB CQ - the SCQ engine runs off this one */
+writel(dmaaddr_lsb(sub),  base + REG_CQ_SUB_THR0_BASEADDR_2);
+writel(dmaaddr_msb(sub),  base + REG_CQ_SUB_THR0_BASEADDR_MSB_2);
+writel(sub_cq_size,       base + REG_CQ_SUB_THR0_DESC_SIZE_2);
+/* break the chicken-and-egg: enable the TG directly */
+writel(sen | TG_SEN_MODE_CMOS_EN, base + REG_TG_SEN_MODE);
+writel(vf  | TG_VFDATA_EN,        base + REG_TG_VF_CON);
+/* trigger */
+if (trigger) writel(CTL_CQ_THR0_START, base + REG_CTL_START);
+wmb();
+/* prove execution */
+p0 = readl(base + REG_CTL_MOD5_EN);   /* the probe table writes 0x155 */
+```
+
+### The three things this tree never did
+
+1. **The CQ only executes at a TG frame start.** Their comment: *"the CQ table
+   programs CMOS_EN/VF_CON, but the CQ only executes at a TG frame start -
+   which never comes while the TG is dead."* So you must raise
+   `TG_SEN_MODE_CMOS_EN` and `TG_VF_CON_TG_VFDATA_EN` yourself before the first
+   trigger, on both `base` and `base_inner`. Every attempt in 8i-8l armed a CQ
+   with no TG running at all, which on this hardware means it was never going
+   to execute regardless of descriptor format.
+2. **`REG_CQ_SUB_THR0_*`.** With `0x200` bit20 set (which is what the vendor
+   reset leaves, see 8i), the engine is in SCQ mode and runs off the *sub* CQ.
+   Programming only `CQ_THR0_*` addresses the wrong thread.
+3. **A first trigger with zero CQI bases latches the engine stuck.** Their
+   words: *"reset() leaves them enabled with zero bases: the first trigger
+   faults on iova 0 and the engine latches stuck (later triggers are ignored)."*
+   So a single bad first trigger is unrecoverable without a reset - which also
+   explains why every attempt after the first in this tree behaved identically.
+
+### A self-test they hand us
+
+`REG_CTL_MOD5_EN` read back as `0x155` proves the table actually executed, and
+`xaga_cq_iova` / `xaga_cq_size` are kept as globals for logging. That is a far
+better success signal than `0x154` / `0x40ac`, which can stay quiet for reasons
+unrelated to execution.
+
+### What this changes
+
+Section 8l closed the CQ question with the wrong descriptor format and no TG
+running. Both mistakes are now identified, in source, with a working reference
+implementation of every part. The remaining work is mechanical:
+
+1. build the ring with the 12-byte format (8m/8p),
+2. programme `CQ_THR0_*` **and** `CQ_SUB_THR0_*`,
+3. raise `TG_SEN_MODE_CMOS_EN` + `TG_VF_CON_TG_VFDATA_EN` on base and inner
+   **while a real sensor is streaming**,
+4. trigger `CTL_CQ_THR0_START` exactly once,
+5. read `CTL_MOD5_EN` back for `0x155`.
