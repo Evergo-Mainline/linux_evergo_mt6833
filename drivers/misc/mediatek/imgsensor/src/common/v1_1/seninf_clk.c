@@ -127,8 +127,17 @@ enum SENINF_RETURN seninf_clk_init(struct SENINF_CLK *pclk)
 		atomic_set(&pclk->enable_cnt[i], 0);
 
 		if (IS_ERR(pclk->mclk_sel[i])) {
-			PK_PR_ERR("cannot get %d clock\n", i);
-			return SENINF_RETURN_ERROR;
+			/*
+			 * Not every clock in the vendor's list exists upstream -
+			 * SCP_SYS_CAM lives in the SCP subsystem and the 192M
+			 * dividers are not modelled as clocks here.  Keep going
+			 * with NULL: clk_prepare_enable()/clk_set_parent() are both
+			 * NULL-safe, so only the clocks this platform really has
+			 * end up being touched.
+			 */
+			PK_DBG("clock %d (%s) not available\n", i,
+			       gseninf_mclk_name[i].pctrl);
+			pclk->mclk_sel[i] = NULL;
 		}
 	}
 #ifdef CONFIG_PM_SLEEP

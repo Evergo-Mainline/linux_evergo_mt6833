@@ -2043,3 +2043,4 @@
 
 /* Vendor ISP6S camera nodes (CAM_A raw / CAMCQ path). */
 #include "mt6833-evergo-isp6s.dtsi"
+#include "mt6833-evergo-camera.dtsi"

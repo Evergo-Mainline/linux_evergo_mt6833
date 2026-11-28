@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Camera bring-up for the Xiaomi MT6833 board (evergo).
+ *
+ * Only the main camera is wired up: S5KJN1 in a SUNNY module, which is what
+ * the vendor's own imgsensor_hw_register_info.c lists first for
+ * IMGSENSOR_SENSOR_IDX_MAIN.
+ *
+ * Bus assignment comes from the vendor camera DTS, where camera_eeprom0 sits
+ * on i2c2 (the main sensor), camera_eeprom1/2 both sit on i2c4 (front and
+ * wide), and the camera power IC wl2866d sits on i2c6.  The sensor nodes are
+ * deliberately given an address that nothing else uses: the imgsensor driver
+ * ignores the DT reg and addresses the sensor with the value from its own
+ * table, so the DT address only exists to keep the I2C core from complaining.
+ *
+ * cam0_vcamio points at the PMIC's vcamio LDO.  The vendor DTS uses
+ * mt_pmic_vtp_ldo_reg there instead, and mainline mt6359.dtsi does not model
+ * VTP at all.  Both are 1.8 V rails; this is the one guess in the file and it
+ * needs confirming on hardware.
+ */
+
+&pio {
+	camera_pins_default: camdefault {
+	};
+
+	camera_pins_cam0_rst_0: cam0-rst0 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO54__FUNC_GPIO54>;
+			slew-rate = <1>;
+			output-low;
+		};
+	};
+
+	camera_pins_cam0_rst_1: cam0-rst1 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO54__FUNC_GPIO54>;
+			slew-rate = <1>;
+			output-high;
+		};
+	};
+
+	/* MCLK is CMMCLK0 on GPIO49; the drive current selects the state. */
+	camera_pins_cam0_mclk_off: cam0-mclk-off {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO49__FUNC_GPIO49>;
+			drive-strength = <1>;
+		};
+	};
+
+	camera_pins_cam0_mclk_2ma: cam0-mclk-2ma {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO49__FUNC_CMMCLK0>;
+			drive-strength = <0>;
+		};
+	};
+
+	camera_pins_cam0_mclk_4ma: cam0-mclk-4ma {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO49__FUNC_CMMCLK0>;
+			drive-strength = <1>;
+		};
+	};
+
+	camera_pins_cam0_mclk_6ma: cam0-mclk-6ma {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO49__FUNC_CMMCLK0>;
+			drive-strength = <2>;
+		};
+	};
+
+	camera_pins_cam0_mclk_8ma: cam0-mclk-8ma {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO49__FUNC_CMMCLK0>;
+			drive-strength = <3>;
+		};
+	};
+};
+
+/* Camera power IC.  Everything below runs off these four rails. */
+&i2c6 {
+	wl2866d: regulator@28 {
+		compatible = "xiaomi,wl2866d";
+		reg = <0x28>;
+		en-gpio = <&pio 59 0>;
+
+		wl2866d_dvdd1: dvdd1 {
+			offset = /bits/ 16 <0x00>;
+			regulator-name = "wl2866d_dvdd1";
+			regulator-min-microvolt = <600000>;
+			regulator-max-microvolt = <2130000>;
+			min-dropout-voltage = <80000>;
+			init-voltage = <1200000>;
+			iout_ua = <650000>;
+		};
+
+		wl2866d_dvdd2: dvdd2 {
+			offset = /bits/ 16 <0x01>;
+			regulator-name = "wl2866d_dvdd2";
+			regulator-min-microvolt = <600000>;
+			regulator-max-microvolt = <2130000>;
+			min-dropout-voltage = <72000>;
+			init-voltage = <1050000>;
+			iout_ua = <650000>;
+		};
+
+		wl2866d_avdd1: avdd1 {
+			offset = /bits/ 16 <0x02>;
+			regulator-name = "wl2866d_avdd1";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <4387500>;
+			min-dropout-voltage = <90000>;
+			init-voltage = <2800000>;
+			iout_ua = <650000>;
+		};
+
+		wl2866d_avdd2: avdd2 {
+			offset = /bits/ 16 <0x03>;
+			regulator-name = "wl2866d_avdd2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <4387500>;
+			min-dropout-voltage = <90000>;
+			init-voltage = <2800000>;
+			iout_ua = <650000>;
+		};
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	camera_main: camera@11 {
+		compatible = "mediatek,camera_main";
+		reg = <0x11>;
+		status = "okay";
+	};
+};
+
+/*
+ * SENINF.  The vendor lists seventeen clock names here; this platform only
+ * has the CAMSYS gates and the top-level muxes, so the rest are left out and
+ * seninf_clk_init() tolerates them (it stores NULL and both
+ * clk_prepare_enable() and clk_set_parent() are NULL-safe).
+ *
+ * No interrupts property, matching the vendor node: seninf_probe() only sets
+ * up an IRQ when irq_of_parse_and_map() returns something.
+ */
+&soc {
+	seninf_top: seninf-top {
+		compatible = "mediatek,seninf_top";
+		reg = <0 0x1a004000 0 0x1000>;
+		clocks = <&camsys_main CLK_CAM_M_CAM>,
+			 <&camsys_main CLK_CAM_M_SENINF>,
+			 <&topckgen CLK_TOP_SENINF_SEL>,
+			 <&topckgen CLK_TOP_CAMTG_SEL>,
+			 <&topckgen CLK_TOP_CAMTG2_SEL>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D8>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D16>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D32>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D4>,
+			 <&topckgen CLK_TOP_UNIVPLL_D6_D8>;
+		clock-names = "SCP_SYS_CAM",
+			      "CAMSYS_SENINF_CGPDN",
+			      "TOP_MUX_SENINF",
+			      "TOP_MUX_CAMTG",
+			      "TOP_MUX_CAMTG2",
+			      "TOP_UNIVP_192M_D8",
+			      "TOP_UNIVP_192M_D16",
+			      "TOP_UNIVP_192M_D32",
+			      "TOP_UNIVP_192M_D4",
+			      "TOP_UNIVPLL_D6_D8";
+		status = "okay";
+	};
+
+	kd_camera_hw1: kd-camera-hw1 {
+		compatible = "mediatek,imgsensor";
+		status = "okay";
+
+		/* Restricts the compiled-in sensor list to the fitted module. */
+		cust-sensor = "s5kjn1sunny_mipi_raw";
+		cam0_enable_sensor = "s5kjn1sunny_mipi_raw";
+
+		cam0_vcama-supply = <&wl2866d_avdd1>;
+		cam0_vcamd-supply = <&wl2866d_dvdd1>;
+		cam0_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+
+		pinctrl-names = "default",
+				"cam0_rst0", "cam0_rst1",
+				"cam0_mclk_off", "cam0_mclk_2mA",
+				"cam0_mclk_4mA", "cam0_mclk_6mA",
+				"cam0_mclk_8mA";
+		pinctrl-0 = <&camera_pins_default>;
+		pinctrl-1 = <&camera_pins_cam0_rst_0>;
+		pinctrl-2 = <&camera_pins_cam0_rst_1>;
+		pinctrl-3 = <&camera_pins_cam0_mclk_off>;
+		pinctrl-4 = <&camera_pins_cam0_mclk_2ma>;
+		pinctrl-5 = <&camera_pins_cam0_mclk_4ma>;
+		pinctrl-6 = <&camera_pins_cam0_mclk_6ma>;
+		pinctrl-7 = <&camera_pins_cam0_mclk_8ma>;
+	};
+};
+
+/*
+ * The tree already carries a minimal mediatek,mt6833-seninf stub from the
+ * first V4L2 attempt.  The vendor seninf_top driver above is the one that
+ * actually programs the mux and CSI for imgsensor, so the stub stays off.
+ */
+&seninf {
+	status = "disabled";
+};
