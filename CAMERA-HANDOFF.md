@@ -2410,20 +2410,22 @@ So the standalone TG test needs that value written by hand first. We already
 have it from our own earlier work: the mainline runs used
 **`0x004 = 0x0516ffef`**, recovered from that same recording.
 
-Also confirmed from `mtk_cam-regs.h`:
+Also noted from `mtk_cam-regs.h`, **but those are ISP7.1 offsets and only the
+bit meanings transfer to ISP6S** - see 8s for the ISP6S map, which differs:
 
 ```
-#define SCQ_EN              BIT(20)     /* inside REG_CQ_EN, 0x0400 -> our 0x200 */
-#define SCQ_SUBSAMPLE_EN    BIT(21)
+#define SCQ_EN              BIT(20)     /* ISP7.1 only - ISP6S has no SCQ */
 #define CQ_THR0_EN          BIT(0)
-#define CTL_DB_EN           BIT(4)      /* inside REG_CTL_MISC, 0x0060 -> our 0x054 */
-#define CTL_DB_LOAD_FORCE   BIT(5)
+#define CTL_DB_EN           BIT(4)
 #define TG_SEN_MODE_CMOS_EN BIT(0)
 #define TG_VFDATA_EN        BIT(0)
 ```
 
-`SCQ_EN = BIT(20)` settles 8i's open question: the `0x00100010` that the vendor
-reset leaves really is SCQ mode enabled, and it is why 8p's sub-CQ matter.
+**Correction to what this section originally said:** ISP6S has no SCQ and no
+sub-CQ at all (`grep -n 'CQ_SUB\|SUB_THR\|SCQ' inc/cam_regs.h` returns
+nothing), so the `0x00100010` the vendor reset leaves is *not* SCQ mode, and
+8p's sub-CQ discussion does not apply here. 8i's open question is answered by
+the ISP6S map in 8s instead.
 
 ### Next concrete action
 
@@ -2433,3 +2435,103 @@ set `0x1F04` bit 0 and `0x1F00` bit 0, then poll `0x104` for VS|TG1|SOF
 If interrupts appear, the TG is running without a sensor and the CQ can be
 tested against it; if they do not, a sensor has to be routed into CAM_A first
 and that becomes the next task instead.
+
+## 8s. The command queue cannot be made to run without a sensor
+
+### The ISP6S register map, measured
+
+Everything below is read from `inc/cam_regs.h` in this tree, whose example
+addresses (`0x1A030210`, `0x1A030074`, `0x1A030154`) confirm that module 7's
+register file starts at `0x1a030000` and that these are plain offsets:
+
+```
+CAM_REG_CTL_EN            0x0004      CAM_REG_CTL_EN2          0x0008
+CAM_REG_CTL_EN3           0x000c      CAM_REG_CTL_DMA_EN       0x0014
+CAM_REG_CTL_DMA2_EN       0x0018      CAM_REG_CTL_START        0x0074
+CAM_REG_CAMCQ_CQ_EN       0x0200      CAM_REG_CQ_THRn_CTL      0x0210 + 12n
+CAM_REG_CQ_THRn_BASEADDR  0x0214 + 12n (third word at 0x0218 + 12n)
+CAM_REG_CTL_RAW_INT6_EN   0x0150      CAM_REG_CTL_RAW_INT6_STATUS 0x0154
+CAM_REG_TG_SEN_MODE       0x1f00      CAM_REG_TG_VF_CON        0x1f04
+CAM_REG_TG_INTER_ST       0x1f3c      CAM_REG_DMA_CQ_COUNTER   0x40ac
+```
+
+- Thread stride is **12 bytes**, i.e. `CTL / BASEADDR / <third word>` and no
+  more: `CQ_THR1_CTL` is 0x21c and `CQ_THR24_CTL` is 0x330, both exactly
+  0x210 + 12n. ISP6S therefore has **no separate DESC_SIZE and no MSB**.
+- `CAMCQ_CQ_CTL` bit0 = EN, bits 4..5 = MODE field (1 = immediate, 2 =
+  continuous), bit8 = DONE_SEL. `CAMCTL_START` bit0 = CQ_THR0_START.
+- `CTL_EN` is at **0x0004 in ISP6S** (0x0008 is EN2). The ISP7.1 header used
+  for earlier reasoning has it at 0x0000; that layout does not apply.
+
+### What the vendor HAL actually does with the queue
+
+From the CQ recording (126717 lines, `cam_a` prefixed writes):
+
+```
+0x004 = 0516ffef   0x008 = 3a3ffd88   0x00c = 01ebb01e
+0x014 = 000bf785   0x018 = 00000308
+0x200 = 00000112   (written once)
+0x210 = 00000010, then 00000011, then 00000021   (EN + MODE transitions)
+0x214 = <ring base>   written 305 times, 5 distinct rings
+0x218 = 00000db8      written ONCE, immediately after the first 0x214
+0x074 = never written at all
+```
+
+Two conclusions fall out of that:
+
+- **0x218 is a size, not the base MSB.** It is written once while the base is
+  rewritten 305 times, and every other buffer address in the recording
+  (`0x4820` IMGO `e874d000`, `0x44a0` AAO `f8c46000`, ...) is a plain 32-bit
+  address whose high word is 0. 3512 = 439 x 8 bytes.
+- **The HAL never triggers the queue from software.** `CTL_START` does not
+  appear. The ring base is simply re-pointed once per frame and the queue
+  executes at the next VS - which is what `mtk_cam-raw.c` says in 8p.
+
+### Six configurations measured, none executes
+
+Tool `isp6s` at `8a955e5b`, image b541, one process per row, `CTL_EN` always
+set to 0x0516ffef, ring = one descriptor writing a known pattern plus END:
+
+| 0x200 | 0x210 | 0x218 | trigger | target reg | result |
+|---|---|---|---|---|---|
+| 00100010 | 11 | 0 | 0x074<-1 | 0x0a0 | unchanged |
+| 00000112 | 11 | 0 | 0x074<-1 | 0x0a0 | unchanged |
+| 00000112 | 11 | 24 | 0x074<-1 | 0x0a0 | unchanged |
+| 00000112 | 21 | 0 | 0x074<-1 | 0x0a0 | unchanged |
+| 00000010 | 01 | 0 | 0x074<-1 | 0x0a0 | unchanged |
+| 00000112 | 11 | db8 | 0x074<-1 | 0x0a0 | unchanged |
+| 00100010 | 11 | - | 0x074<-1 | 0x0060 | unchanged |
+| 00100010 | 21 | - | none | 0x0060 | unchanged |
+| 00000112 | 11 | - | 0x074<-1 x2 | 0x0060 | unchanged |
+
+In every row the tool verified its own writes: `0x210`, `0x214` and `0x218`
+read back exactly what was written, so this is not a failed write. `0x0150`
+was set to 1 to unmask CQ_THR0_DONE, yet `0x0154` never shows bit 0 and
+`0x40ac` (DMA_CQ_COUNTER) never leaves 0. `0x0060` was used as the target for
+the last three rows specifically to rule out 0x0a0 being read-only; it is
+writable - the vendor table writes 0x000b6005 there - and the queue still did
+not touch it.
+
+Also ruled out, by reading the source rather than by experiment:
+
+- `EP_NO_CLKMGR` looked like it might be skipping the real clock enables, but
+  it is defined inside `#ifdef EP_STAGE` and `EP_STAGE` is commented out, so
+  `ISP_EnableClock()` takes the CCF branch and `Prepare_Enable_ccf_clock()`
+  does `clk_prepare_enable()` on all 18 DTS clocks.
+- `ISP_mmap` refuses module 0 (`mmap 0x1a000000 ...: Resource temporarily
+  unavailable`), so the internal `CAMSYS_REG_CG_CON`/`CG_CLR` gates cannot be
+  cleared from userspace yet. The value observed at close is 0x7de3a.
+
+### The conclusion
+
+The queue engine never fetches in any configuration reachable from
+userspace. The one precondition we cannot supply is a **TG frame start**:
+`0x210` mode 2 is continuous and is the mode the HAL uses, mode 1 (immediate)
+plus a software `CTL_START` does nothing, and the vendor's own driver never
+writes `CTL_START` either. A TG produces VS only when something feeds
+SENINF/CAM_A, i.e. a real sensor - and no imgsensor driver exists in this
+tree yet.
+
+So the next step is not another register combination. It is either porting a
+sensor driver so CAM_A's TG can be started, or accepting that the ISP can only
+be exercised end-to-end once a sensor exists.
