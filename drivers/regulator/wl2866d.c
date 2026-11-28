@@ -444,8 +444,9 @@ static int wl2866d_init(struct  wl2866d_chip *chip)
 	 */
 	chip->en_gpio = devm_gpiod_get(chip->dev, "en", GPIOD_OUT_LOW);
 	if (IS_ERR(chip->en_gpio)) {
-		pr_err("%s:%d, en gpio not specified\n",
-						__func__, __LINE__);
+		pr_err("%s:%d, en gpio not available: %ld\n",
+							__func__, __LINE__,
+							PTR_ERR(chip->en_gpio));
 		return PTR_ERR(chip->en_gpio);
 	}
 
