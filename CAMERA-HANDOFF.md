@@ -1958,3 +1958,59 @@ and MTK's kernel code demonstrably never starts a CQ thread itself.
 
 Reaching the CQ from Linux therefore needs either that userspace HAL, or the
 programming guide for the CAMCQ engine. Both are outside this tree.
+
+## 8l. The end of the line: byte-identical to the vendor's working state
+
+The last two unknowns were the access path and the descriptor contents. Both
+were closed on b537.
+
+`ISP_mmap()` (it exists on /dev/camera-isp and was never used before) remaps a
+module's physical register aperture with pgprot_noncached, which is exactly how
+the vendor HAL writes registers - it never uses ISP_WRITE_REG for the CQ.
+Implementing that path in the client gives mmap reads identical to the ioctl
+reads, so the window is right.
+
+The descriptor ring was then filled from the vendor's own recording,
+`ispcap/rec-cq-1121-235842.txt`: its init record holds 3159 commands, the first
+439 of which is exactly what the vendor's own `0x218 = 0xdb8` describes.
+
+Final run, everything on one open file:
+
+```
+pwr 7 1                 MTK's ISP_EnableClock, incl. the CAMCTL_CCU_INTx_EN block
+reset 7                 MTK's ISP_Reset
+heap 20000              /dev/dma_heap/system
+map 7 0                 pa=0xff7e0000 (CAM IOMMU domain)
+dblob 439 slots         the vendor's own first 439 commands
+mm 1a030000             pgprot_noncached register window
+wq 200 12               vendor's pre-arm value
+armq db8                0x218=0xdb8, 0x214=0xff7e0000, 0x210=0x21 via mmap
+wq 200 112              vendor's armed value
+```
+
+and the state afterwards:
+
+```
+0200 00000112     identical to the vendor's
+0210 00000021     identical
+0214 ff7e0000     a real descriptor ring in the CAM IOMMU domain
+0154 00000000     CQ_THR0_DONE_ST: never set
+40ac 00000000     DMA_CQ_COUNTER: never increments
+00c8..00d4 0      the CQ-maintained DMA state block is never touched
+```
+
+There is no variable left on the Linux side. The CQ block is configured
+byte-for-byte as it is configured on the device where it works, is written
+through the same access path the working HAL uses, and is powered and reset by
+MTK's own code - and it does not consume one descriptor.
+
+### Verdict
+
+Starting a CAMCQ thread on this SoC is not reproducible from Linux with the
+information available. MTK's kernel never starts one; the HAL does something
+this tree cannot observe or imitate. Anyone picking this up should not spend
+more time on register sequences - the answer is not in the register file.
+
+The reachable paths to an actual image are the ones already identified:
+CAMSV (independent capture path, no CQ, driver already in this tree), or
+running MTK's Android camera userspace on top of the vendor stack.
