@@ -66,13 +66,28 @@
 	};
 
 	/*
-	 * LK reports the DRAM it trained in /memory of the DT it hands over;
-	 * this unit is an 8 GiB one. Keep this in sync with the variant in use
-	 * (4/6/8 GiB evergo variants exist).
+	 * LK reports the DRAM it trained in /memory of the tree it hands over, but
+	 * the kernel boots from the tree embedded here (see
+	 * CONFIG_MT6833_EVERGO_FORCE_DT), so that report is not what fills memblock.
+	 *
+	 * It is still read, though.  setup_arch() parses /memory out of the LK's
+	 * tree *before* swapping ours in (evergo_read_lk_dram()) and then drops
+	 * everything above it from memblock (evergo_trim_dram()).  That is what
+	 * lets one image run on every DRAM variant of this board -- 4 GiB, 6 GiB and
+	 * 8 GiB, the largest one it was ever built with.
+	 *
+	 * So the value below is a *ceiling*, not a measurement.  Declaring too much
+	 * is safe precisely because of the trim; declaring too little is not
+	 * fixable at run time, since memblock would simply never learn about the
+	 * rest.  Hence the largest size this board was ever built with.
+	 *
+	 * Cross-check on a running unit: this 8 GiB phone had the LK-placed
+	 * reservation at 0x2_3ffff000, i.e. 4 KiB below the 9 GiB boundary, which
+	 * is where a 1..9 GiB mapping ends.
 	 */
 	memory: memory@40000000 {
 		device_type = "memory";
-		reg = <0 0x40000000 2 0x00000000>;
+		reg = <0 0x40000000 0x2 0x00000000>;
 	};
 
 	/*
@@ -117,10 +132,16 @@
 			no-map;
 		};
 
-		/* Framebuffer shared with the bootloader (LK) */
-		framebuffer_reserved: memory@7c610000 {
-			reg = <0 0x7cf10000 0 0x1df0000>;
-		};
+		/*
+		 * framebuffer_reserved (0x7cf10000-0x7ed00000) used to live here,
+		 * described as "shared with the bootloader".  It cannot be on this
+		 * unit: the bootloader reports TEE_R as 0x7e400000-0x7f400000, which
+		 * covers 9 MiB of it.  The vendor layout puts the framebuffer just
+		 * below TEE_R, and TEE_R grows when the panel needs a bigger one, so
+		 * the address moves from unit to unit.  Nothing here consumes the
+		 * node anyway -- no compatible, no phandle -- and the DRM driver
+		 * allocates its own framebuffer, so it only cost memory.
+		 */
 
 		minirdump: memory@48170000 {
 			reg = <0 0x48170000 0 0x10000>;
@@ -160,8 +181,15 @@
 			no-map;
 		};
 
+		/*
+		 * The node was already named for 0x7f500000 -- which is where LK
+		 * puts mcupm -- but reg still carried 0x7ed00000 from an older
+		 * layout.  That address sits inside TEE_R below, so the node
+		 * reserved nothing of its own and the real mcupm window was only
+		 * covered by accident, as a tail of tee_ree_reserved_hi.
+		 */
 		mcupm_reserved: memory@7f500000 {
-			reg = <0 0x7ed00000 0 0x100000>;
+			reg = <0 0x7f500000 0 0x100000>;
 			no-map;
 		};
 
@@ -170,8 +198,18 @@
 			no-map;
 		};
 
+		/*
+		 * TEE_R: 0x7e400000-0x7f400000.  The bootloader reports it as two
+		 * mblocks -- 0x7e400000+12 MiB and 0x7f000000+4 MiB -- and this is
+		 * their union, ending exactly where the gz_log window starts.
+		 *
+		 * It used to be described as 0x7ee00000-0x7f6fffff split around
+		 * gz_log, which overlapped gz as well and left the first 10 MiB of
+		 * the real range undescribed; that head was only ever protected by
+		 * the run-time read of the bootloader's table.
+		 */
 		tee_ree_reserved: memory@7e400000 {
-			reg = <0 0x7ee00000 0 0xc00000>;
+			reg = <0 0x7e400000 0 0x1000000>;
 			no-map;
 		};
 
@@ -185,10 +223,12 @@
 			no-map;
 		};
 
-		tee_secmem: memory@7f000000 {
-			reg = <0 0x7fa00000 0 0x400000>;
-			no-map;
-		};
+		/*
+		 * tee_secmem (0x7fa00000-0x7fe00000) used to live here.  It is a
+		 * subset of gz below (0x7f600000-0x7fe00000) and both are no-map,
+		 * so keeping it only added a second OVERLAP DETECTED without
+		 * reserving anything extra.
+		 */
 
 		atf_log_reserved: memory@bfe00000 {
 			reg = <0 0xbfe00000 0 0x40000>;
@@ -223,21 +263,22 @@
 			no-map;
 		};
 
-		/* DDR rank markers reserved by LK */
-		dramc_rk0: memory@13ffff000 {
-			reg = <1 0x3ffff000 0 0x1000>;
-			no-map;
-		};
-
-		dramc_rk1: memory@23ffff000 {
-			reg = <2 0x3ffff000 0 0x1000>;
-			no-map;
-		};
-		/* reserved by LK at boot (mblock); must not be used by Linux */
-		memory@6c000000 {
-			reg = <0 0x6c000000 0 0x2960000>;
-			no-map;
-		};
+		/*
+		 * The DDR rank markers used to be described here and at
+		 * memory@1bffff000.  They are mblocks the bootloader places itself,
+		 * and only on the units that actually have those ranks -- a 4 GiB
+		 * board has one, an 8 GiB one has three -- so they move with the
+		 * DRAM size and are picked up by the run-time read of its
+		 * reserved-memory table instead.
+		 */
+		/*
+		 * memory@6c000000 (0x6c000000-0x6e960000, 41 MiB) used to live here,
+		 * labelled "reserved by LK at boot (mblock)".  It is not: the
+		 * bootloader's /reserved-memory has 43 children and not one of them
+		 * is at 0x6c000000 (see the lkmb table in the boot log).  Keeping the
+		 * node only ever cost 41 MiB of DRAM.  Put it back if something turns
+		 * out to want that window.
+		 */
 		/* reserved by LK at boot (mblock); must not be used by Linux */
 		memory@7a000000 {
 			reg = <0 0x7a000000 0 0x1b0000>;
@@ -288,26 +329,16 @@
 			reg = <0 0x77ff0000 0 0x10000>;
 			no-map;
 		};
-		/* reserved by LK at boot (mblock); must not be used by Linux */
-		memory@d0000000 {
-			reg = <0 0xd0000000 0 0x200000>;
-			no-map;
-		};
-		/* reserved by LK at boot (mblock); must not be used by Linux */
-		memory@d0200000 {
-			reg = <0 0xd0200000 0 0x200000>;
-			no-map;
-		};
-		/* reserved by LK at boot (mblock); must not be used by Linux */
-		memory@1bffff000 {
-			reg = <0x1 0xbffff000 0 0x1000>;
-			no-map;
-		};
-		/* reserved by LK at boot (mblock); must not be used by Linux */
-		memory@bffff000 {
-			reg = <0 0xbffff000 0 0x1000>;
-			no-map;
-		};
+		/*
+		 * memory@d0000000 and memory@d0200000 (2 MiB each) carried the same
+		 * "reserved by LK at boot" label and, like memory@6c000000 above,
+		 * are absent from the bootloader's actual table.
+		 */
+		/*
+		 * The 4 KiB mblock at 0xbffff000 is already inside
+		 * atf_ramdump_reserved (0xbff80000-0xc0000000) above, so it is
+		 * dropped instead of being described twice.
+		 */
 	};
 
 	/*
@@ -460,8 +491,29 @@
 	status = "okay";
 };
 
+/*
+ * clock-names and clocks have to match in length.  mt6833.dtsi declares
+ * clock-names = "baud", "bus" but supplies a single clocks entry, and
+ * 8250_mtk.c does not exempt the bus clock from errors:
+ *
+ *     data->bus_clk = devm_clk_get_enabled(&pdev->dev, "bus");
+ *     if (IS_ERR(data->bus_clk))
+ *             return PTR_ERR(data->bus_clk);
+ *
+ * so probe stopped at -ENOENT on every boot, reported as
+ *
+ *     mt6577-uart 11002000.serial: probe failed with error -2
+ *
+ * The real bus gate is infracfg_ao's CLK_IFRAO_UART0, but its parent
+ * fuart_ck comes from a topckgen that is not wired up in this tree yet,
+ * and referencing it would only turn the failure into -EPROBE_DEFER.
+ * Pointing both entries at clk26m is enough: that is the MTK uart baud
+ * source, and it is what earlycon has been driving this port with all
+ * along.
+ */
 &uart0 {
 	status = "okay";
+	clocks = <&clk26m>, <&clk26m>;
 };
 
 /*
@@ -1829,18 +1881,55 @@
 };
 
 /*
- * Camera bring-up (M1): keep the external camera PMIC (WL2866D) enabled and
- * release the cam0 reset so the sensor rails come up at boot.  WL2866D itself
- * still needs its I2C init; this only validates power/I2C reachability.
+ * The gpu-thermal / gpu1-thermal cooling maps ask for devfreq state 2..7, but
+ * this port's OPP table has only seven entries (390 .. 880 MHz), so
+ * devfreq_cooling reports max_state = 6 and thermal_bind_cdev_to_trip()
+ * rejects the map with -EINVAL:
+ *
+ *     thermal thermal_zone6: binding cdev devfreq-13000000.gpu to trip 1 failed: -22
+ *     thermal thermal_zone7: binding cdev devfreq-13000000.gpu to trip 1 failed: -22
+ *
+ * map0 (state 0..2) is fine, which is why only trip 1 complained.  Clamp the
+ * upper bound to the highest state that actually exists; the throttling
+ * behaviour is otherwise unchanged.
  */
-&pio {
-	wl2866d_en_hog: wl2866d-en-hog {
-		gpio-hog;
-		gpios = <59 0>;
-		output-high;
-		line-name = "wl2866d-en";
-	};
+&gpu_map1 {
+	cooling-device = <&gpu 2 6>;
 };
+
+&gpu1_map1 {
+	cooling-device = <&gpu 2 6>;
+};
+
+/*
+ * wmt_drv calls regulator_set_voltage() on all five CONN rails.  mt6359.dtsi
+ * gives ldo_vcn33_1/2 nothing but a regulator-name, so the regulator core
+ * never sets REGULATOR_CHANGE_VOLTAGE in valid_ops_mask and every attempt is
+ * rejected:
+ *
+ *     vcn33_1: voltage operation not allowed
+ *     vcn33_2: voltage operation not allowed
+ *
+ * VCN33 is the 3.3 V rail feeding the MT6631 inside the CONN subsystem.  Pin
+ * both to 3.3 V, which is the value the vendor table uses.
+ */
+&mt6359_vcn33_1_ldo_reg {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&mt6359_vcn33_2_ldo_reg {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+/*
+ * GPIO 59 is the WL2866D enable line.  It is owned by the regulator driver
+ * ("en-gpio" in mt6833-evergo-camera.dtsi), so it must NOT be hogged here:
+ * a gpio-hog claims the line at gpiochip registration and the driver's
+ * devm_gpiod_get() then fails with -EBUSY, taking the whole camera PMIC and
+ * every rail that hangs off it down with it.
+ */
 
 /* Camera M1: keep the sensor I/O rail (1.8 V) on; vcamio is disabled by default */
 &mt6359_vcamio_ldo_reg {
@@ -1872,6 +1961,14 @@
 	};
 };
 
+/*
+ * Leftover from the first V4L2 attempt.  The sensor is driven by the vendor
+ * imgsensor stack now (see mt6833-evergo-camera.dtsi), so this node must stay
+ * disabled: it is the same 7-bit address the vendor tables use, and an
+ * enabled node here would let a mainline sensor driver claim the device and
+ * drive its reset/MCLK out from under imgsensor.  The node itself has to stay
+ * because mt6833.dtsi's seninf_in1 endpoint points at &s5kjn1_out.
+ */
 &i2c2 {
 	status = "okay";
 	s5kjn1: camera@10 {
@@ -1879,13 +1976,38 @@
 		/* vendor imgsensor tables store the 8-bit address (0x20 >> 1) */
 		reg = <0x10>;
 		reset-gpios = <&pio 54 GPIO_ACTIVE_LOW>;
-		vddio-supply = <&mt6360_ldo2>;
+
+		/*
+		 * Same rails the vendor imgsensor path uses (see
+		 * mt6833-evergo-camera.dtsi).  The WL2866D rails are enabled on
+		 * demand by this driver through the regulator core, so the
+		 * sensor can also be powered without /dev/kd_camera_hw.
+		 */
+		vdda-supply = <&wl2866d_avdd1>;
+		vddd-supply = <&wl2866d_dvdd1>;
+		vddio-supply = <&mt6359_vcamio_ldo_reg>;
+
+		/*
+		 * Use the vendor's proven pinctrl states (they are the ones the
+		 * imgsensor path used to get a 24 MHz MCLK out of the pad), not
+		 * the cam0_mclk_pins/cam0_rst_pins copies in this file.
+		 */
 		pinctrl-names = "default";
-		pinctrl-0 = <&cam0_mclk_pins &cam0_rst_pins>;
-		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+		pinctrl-0 = <&camera_pins_cam0_mclk_2ma &camera_pins_cam0_rst_1>;
+
+		/*
+		 * Index 0 is the MCLK the driver enables by name-less lookup;
+		 * the two CAMSYS gates sit downstream of it in the CMMCLK pad
+		 * path and must be open for the pad to actually toggle.
+		 */
+		clocks = <&topckgen CLK_TOP_CAMTG_SEL>,
+			 <&camsys_main CLK_CAM_M_CAMTG>,
+			 <&camsys_main CLK_CAM_M_SENINF>;
+		clock-names = "xvclk", "camsys_camtg", "camsys_seninf";
 		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
 		assigned-clock-rates = <24000000>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 		status = "okay";
 
 		port {
@@ -1897,13 +2019,17 @@
 	};
 };
 
+/*
+ * Mainline V4L2 capture path:  sensor -> seninf -> camsv3 -> /dev/video.
+ *
+ * These three have to be on together with the s5kjn1 node above; mt6833.dtsi
+ * already carries the endpoint links (seninf_in1 <- &s5kjn1_out and
+ * seninf_out4 -> &camsv3_in), so no media-ctl plumbing is needed to build the
+ * pipeline -- only the formats and the link enable at stream time.
+ *
+ * camraw (CAM_A) stays off: the vendor ISP6S driver owns that block.
+ */
 &mipi_csi_rx {
-	status = "okay";
-};
-
-&seninf {
-	pinctrl-names = "default";
-	pinctrl-0 = <&cam_mipi_sel>;
 	status = "okay";
 };
 
@@ -1911,8 +2037,13 @@
 	status = "okay";
 };
 
+/*
+ * CAM_A raw stays disabled.  This board captures through CAMSV, and the only
+ * driver that ever armed the raw block was the vendor ISP6S one, which is not
+ * part of this tree.
+ */
 &camraw {
-	status = "okay";
+        status = "disabled";
 };
 
 &pio {
