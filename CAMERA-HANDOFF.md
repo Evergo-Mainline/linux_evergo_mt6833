@@ -1900,3 +1900,61 @@ has been reading the right register all along. It is not an artifact.
 - `CQ_THR0_CTL` 0x210, `CQ_THR0_BASEADDR` 0x214, thread stride 0x0C, so
   0x218 is THR0's third slot and is **never written by MTK's kernel** — the
   descriptor size is not programmed by the driver at all, only by the HAL.
+
+## 8k. Driving the CQ through MTK's own driver: still does not start
+
+Rather than keep poking registers from the mainline driver, the vendor ISP6S
+driver itself was ported into this tree (see the commits for
+`drivers/misc/mediatek/cameraisp`). That removes every excuse the earlier
+attempts had, and the outcome is clean.
+
+b533, one process, one open file (`ISP_release` drops the clocks, so the whole
+sequence has to stay on the same fd):
+
+```
+pwr 7 1                          -> clocks on via MTK's ISP_EnableClock,
+                                    incl. the CAMCTL_CCU_INTx_EN block
+reset 7                          -> MTK's ISP_Reset runs for CAM_A
+heap 20000                       -> /dev/dma_heap/system, 128 KiB
+map 7 0                          -> ISP_CMD_ION_MAP_PA (implemented for this,
+                                    the header declared it with no handler)
+                                    pa=0xff7e0000 size=0x10000
+fill 1b7 / desc 0..4             -> 439 slots, first 5 from the vendor's own
+                                    init record
+arm db8                          -> 0x218=0xdb8, 0x214=0xff7e0000, 0x210=0x21
+```
+
+Result:
+
+```
+0210 00000021     0x210 accepted (EN=1, MODE=2)
+0154 00000000     CQ_THR0_DONE_ST: never set
+40ac 00000000     DMA_CQ_COUNTER: never increments
+00c8 00000000     CQ-maintained DMA state: untouched
+00cc/00d0/00d4 0
+```
+
+So with MTK's own clock enable, MTK's own reset, and a descriptor ring at an
+IOVA in the CAM IOMMU domain (0xff7e0000, the same range the HAL uses -
+its recording shows 0xfd0f9000, 0xff693000, 0xff682000), the engine still does
+not consume a single descriptor.
+
+### What this rules out, now for good
+
+- not the clock tree (MTK enabled it)
+- not the CAMSYS power-on or init order (MTK did it)
+- not the register values (each one reads back as written)
+- not the descriptor address (real IOVA, real CAM domain, 34-bit mask)
+- not the descriptor contents (the vendor's own first five commands)
+- not the IOMMU (no fault, buffer attached to the module's device)
+
+### The remaining asymmetry
+
+The vendor HAL never uses `ISP_WRITE_REG` for the CQ. Per section 8f it
+programs the CQ block by plain mmap, and `/dev/mem` is closed by
+`CONFIG_STRICT_DEVMEM`, so it must be mapping some node this tree does not
+expose. That is the one path we have never been able to observe or reproduce,
+and MTK's kernel code demonstrably never starts a CQ thread itself.
+
+Reaching the CQ from Linux therefore needs either that userspace HAL, or the
+programming guide for the CAMCQ engine. Both are outside this tree.
