@@ -15,5 +15,6 @@ endmenu
 menu "MediaTek camera ISP"
 
 source "drivers/misc/mediatek/cameraisp/Kconfig"
+source "drivers/misc/mediatek/imgsensor/Kconfig"
 
 endmenu

@@ -8,3 +8,4 @@
 #
 obj-$(CONFIG_MTK_GEN4M_WIFI) += connectivity/
 obj-$(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT) += cameraisp/
+obj-$(CONFIG_MTK_IMGSENSOR) += imgsensor/

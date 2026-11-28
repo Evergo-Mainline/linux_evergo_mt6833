@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# MediaTek vendor camera sensor framework (ACDK "imgsensor").
+#
+# Ported from kernel_xiaomi_mt6833 (4.14, evergo) so that a real sensor can be
+# brought up: the ISP6S command queue only executes at a TG frame start, and a
+# TG only produces one when SENINF is fed by an actual MIPI stream.
+
+config MTK_IMGSENSOR
+	bool "MediaTek camera sensor framework (vendor ACDK)"
+	depends on I2C && OF
+	help
+	  Vendor imgsensor framework.  It creates /dev/imgsensor and drives the
+	  sensors directly over I2C, programming their MIPI timing into SENINF.
+	  This is the pre-V4L2 ACDK interface, not a V4L2 subdev, which is all
+	  the evergo bring-up needs.
+
+if MTK_IMGSENSOR
+
+config MTK_IMGSENSOR_S5KJN1
+	bool "  Samsung S5KJN1 (evergo main camera, SUNNY module)"
+	default y
+	help
+	  IMGSENSOR_MAIN on evergo.  The vendor hardware-info table in
+	  imgsensor_hw_register_info.c lists S5KJN1/SUNNY first for the main
+	  camera and OV50C40/OFILM as the alternative module.
+
+endif
