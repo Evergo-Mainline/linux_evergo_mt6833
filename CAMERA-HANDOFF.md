@@ -2315,3 +2315,69 @@ implementation of every part. The remaining work is mechanical:
    **while a real sensor is streaming**,
 4. trigger `CTL_CQ_THR0_START` exactly once,
 5. read `CTL_MOD5_EN` back for `0x155`.
+
+## 8q. Mapping 8p's sequence onto ISP6S: measured, partly unresolved
+
+`mtk_cam-regs.h` in the MT6895 tree gives the ISP7.1 map, and the CQ block there
+is offset by 0x200 from ours (their `REG_CQ_EN` 0x0400 is our 0x200, their
+`REG_CQ_THR0_CTL` 0x0410 is our 0x210, their `REG_CQ_THR0_BASEADDR` 0x0414 is
+our 0x214). The rest of it:
+
+```
+REG_CQ_THR0_BASEADDR_MSB     0x0418     ours would be 0x218
+REG_CQ_THR0_DESC_SIZE        0x041C     ours would be 0x21C
+REG_CQ_SUB_CQ_EN             0x06B0     ours would be 0x4B0
+REG_CQ_SUB_THR0_CTL          0x06C0     ours would be 0x4C0
+REG_CQ_SUB_THR0_BASEADDR_1   0x06C4     ours would be 0x4C4
+REG_CQ_SUB_THR0_BASEADDR_2   0x06CC     ours would be 0x4CC
+REG_CQ_SUB_THR0_DESC_SIZE_2  0x06D8     ours would be 0x4D8
+```
+
+**The plain -0x200 shift does not hold across the whole block.** ISP7.1 puts a
+BASEADDR_MSB between BASEADDR and DESC_SIZE; ISP6S's own header has only three
+slots per thread - `CQ_THR0_CTL` 0x210, `CQ_THR0_BASEADDR` 0x214, and 0x218 -
+with `CQ_THR1_CTL` at 0x21C. So on ISP6S, 0x218 is the third slot (which the
+vendor HAL writes as a size, 0xdb8) and there is no MSB. That matches the
+vendor's own 6.6 ISP6S driver, which never writes a DESC_SIZE at all.
+
+Measured on b538 after `pwr 7 1` + `reset 7`, reading through `ISP_mmap`:
+
+```
+0010 00000000        ISP7.1's REG_CTL_MOD5_EN is 0x0010 too; reads 0
+04b0 00000000
+04c0 0000000f        0x4C0..0x4D8 are not all zero
+04c4 00000110
+04c8 00000064
+04cc 2ab10d00
+04d0 2ab10d00
+04d4 00000000
+04d8 00000000
+1f00 00000000        TG_SEN_MODE: TG is off, as expected after reset
+1f04 00000000        TG_VF_CON:   ditto
+1f08 7fff0000
+1f0c 3fff0000
+```
+
+Two honest conclusions:
+
+1. **`TG_SEN_MODE` (0x1F00) and `TG_VF_CON` (0x1F04) exist on ISP6S and read 0
+   after reset**, and the vendor driver itself clears bit 0 of each when it
+   stops a stream, so bit 0 is the enable. Section 8p's step 3 is therefore
+   translatable: set bit 0 of both, on the CAM_A aperture, before the trigger.
+2. **The sub-CQ location is unresolved.** 0x4C0=0xF, 0x4C4=0x110 and
+   0x4CC/0x4D0=0x2ab10d00 are not what a just-reset sub-CQ block would hold,
+   and they could equally be an unrelated block (the value 0x2ab10d00 looks
+   like a counter, not an address). Applying the -0x200 shift here is an
+   assumption, not a measurement, and it should not be acted on until the
+   registers are shown to respond like a CQ thread - write a known base,
+   read it back, and see whether DESC_SIZE takes a size.
+
+### The precondition still missing
+
+Even with the TG bits set, a TG produces no frame starts without a sensor
+feeding CAM_A's SENINF path. In the mainline experiments (8b-8c) we saw
+`0x0043` = VS|TG1|SOF in CAM_A's status, so the TG did run then - because the
+mainline camraw driver and SENINF were both live. On b530-b538 the vendor
+driver owns CAM_A and `&camraw` is disabled, so no sensor is routed there and
+the TG stays dead. That is the difference between those two sets of runs, and
+it is the thing to fix before any further CQ attempt.
