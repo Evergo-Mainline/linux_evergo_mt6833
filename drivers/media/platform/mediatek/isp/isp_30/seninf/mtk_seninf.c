@@ -866,8 +866,8 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 #define MT6833_CAM_MUX_OPT	0x0420
 #define MT6833_CAM_MUX_CHK0	0x0500
 #define MT6833_CAM_MUX_CHK1	0x0504
-#define MT6833_CSI2_CTRL	0x0210
-#define MT6833_CSI2_BLOCK	0x0a00
+#define MT6833_CSI2_CTRL	0x2210
+#define MT6833_CSI2_BLOCK	0x2a00
 #define MT6833_MUX_CTRL		0x0d00
 #define MT6833_MUX_CTRL_1	0x0d04
 #define MT6833_CAMSV_CAMMUX	5
