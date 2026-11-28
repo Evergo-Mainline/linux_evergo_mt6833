@@ -2381,3 +2381,55 @@ mainline camraw driver and SENINF were both live. On b530-b538 the vendor
 driver owns CAM_A and `&camraw` is disabled, so no sensor is routed there and
 the TG stays dead. That is the difference between those two sets of runs, and
 it is the thing to fix before any further CQ attempt.
+
+## 8r. Step 1 measured: the TG bits stick, but the pipeline is still off
+
+Ran on b538 through `ISP_mmap`, one process, `pwr 7 1` then `reset 7`:
+
+```
+before:  1f00 00000000   1f04 00000000   0004 00000000   0104 00000000
+after:   1f00 00000001   1f04 00000001   0004 00000000   0104 00000000
+         0154 00000000   40ac 00000000   0010 00000000
+```
+
+So:
+
+- `TG_SEN_MODE` (0x1F00) and `TG_VF_CON` (0x1F04) accept bit 0 and hold it.
+- **`CTL_EN` at 0x004 stays 0**, and `INT_STATUS` (0x104) never leaves 0 - no
+  interrupt of any kind, which is consistent with the pipeline being disabled.
+- `0x0010` (ISP7.1's `REG_CTL_MOD5_EN`) stays 0; nothing has written it.
+
+The reason `0x004` is 0 is now clear from the sources: **the ISP6S vendor driver
+never writes the pipeline-enable registers.** `inc/cam_regs.h` has no
+`CAMCTL_EN` symbol at all. Enabling CAM_EN / TG_EN / IMGO and every other
+engine is part of the **command queue table** - that is what libcamera's
+`composer/desc_table_*.h` contains, and it is what the vendor `cqdump`
+recording's 3159-entry init record was.
+
+So the standalone TG test needs that value written by hand first. We already
+have it from our own earlier work: the mainline runs used
+**`0x004 = 0x0516ffef`**, recovered from that same recording.
+
+Also confirmed from `mtk_cam-regs.h`:
+
+```
+#define SCQ_EN              BIT(20)     /* inside REG_CQ_EN, 0x0400 -> our 0x200 */
+#define SCQ_SUBSAMPLE_EN    BIT(21)
+#define CQ_THR0_EN          BIT(0)
+#define CTL_DB_EN           BIT(4)      /* inside REG_CTL_MISC, 0x0060 -> our 0x054 */
+#define CTL_DB_LOAD_FORCE   BIT(5)
+#define TG_SEN_MODE_CMOS_EN BIT(0)
+#define TG_VFDATA_EN        BIT(0)
+```
+
+`SCQ_EN = BIT(20)` settles 8i's open question: the `0x00100010` that the vendor
+reset leaves really is SCQ mode enabled, and it is why 8p's sub-CQ matter.
+
+### Next concrete action
+
+In one process: `pwr 7 1`, `reset 7`, `mm 1a030000`, write `0x004 = 0x0516ffef`,
+set `0x1F04` bit 0 and `0x1F00` bit 0, then poll `0x104` for VS|TG1|SOF
+(bits 0, 1 and 6 - that is the `0x0043` our mainline driver used to see).
+If interrupts appear, the TG is running without a sensor and the CQ can be
+tested against it; if they do not, a sensor has to be routed into CAM_A first
+and that becomes the next task instead.
