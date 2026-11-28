@@ -2014,3 +2014,55 @@ more time on register sequences - the answer is not in the register file.
 The reachable paths to an actual image are the ones already identified:
 CAMSV (independent capture path, no CQ, driver already in this tree), or
 running MTK's Android camera userspace on top of the vendor stack.
+
+## 8m. THE ANSWER: the CQ descriptor format was wrong all along
+
+Found in `MT6895-Mainline/linux`, branch `7.3-mt6895-xiaomi-xaga`, file
+`drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam-raw.h`. They run a
+mainline-style V4L2 CAMSYS driver on an Android Common Kernel and have the
+descriptor format documented from a working Android capture trace.
+
+```
+Each descriptor is 12 bytes: { u32 ctrl; u64 values_iova; }
+  ctrl[15:0]  = first CAM register address bits [15:0]
+  ctrl[31:27] = register address bits [20:16]
+  ctrl[26:16] = count - 1 (10 bits)
+  values_iova = bus address of the first u32 value word.
+The table ends with an END descriptor: ctrl = 0x06000000 + 8 zero bytes.
+```
+
+and a real one from their trace:
+
+```
+desc0 = 0x18040700, values_iova = 0x3_f380ff90
+```
+
+decodes to register 0x030700, five values, the values themselves living at
+`values_iova`.
+
+### Why this matters
+
+Every CQ ring this tree has ever submitted was built from **8-byte
+`{register, value}` pairs**, taken from the vendor register-write recording.
+The engine never parsed one of them, because a descriptor is 12 bytes and the
+second field is a *pointer to the values*, not a value. It follows that:
+
+- `0x218 = 0xdb8` (3512) is not a whole number of 12-byte descriptors
+  (292.67), which on its own should have been a warning
+- nothing we could ever write into `0x200`/`0x210`/`0x214` was going to help
+- every "the engine is idle" observation in 8h-8l was the engine correctly
+  refusing to execute garbage
+
+### Reopening the CQ question
+
+This is not a dead end after all - 8l's conclusion was drawn with the wrong
+descriptor format. What is needed now is a CQ generator that emits:
+
+1. a descriptor table of 12-byte entries at the head of the ring,
+2. the value words at the tail, with each `values_iova` pointing at them,
+3. a terminating `ctrl = 0x06000000` END descriptor,
+4. `0x218` = 12 * ndesc + trailing end, i.e. a multiple of 12.
+
+The ISP6S variant may differ in details, but the CAMCQ block is the same
+generation of hardware and the isp7_1 structure is the best reference
+available.
