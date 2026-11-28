@@ -89,7 +89,12 @@
 			regulator-min-microvolt = <600000>;
 			regulator-max-microvolt = <2130000>;
 			min-dropout-voltage = <80000>;
-			init-voltage = <1200000>;
+			/*
+			 * The vendor power sequence asks for Vol_1050 on DVDD for
+			 * the S5KJN1 module fitted here (imgsensor_pwr_seq.c), not
+			 * the 1.2 V this rail defaults to.
+			 */
+			init-voltage = <1050000>;
 			iout_ua = <650000>;
 		};
 
@@ -145,6 +150,43 @@
  * up an IRQ when irq_of_parse_and_map() returns something.
  */
 &soc {
+	/*
+	 * seninf_reg_of_dev() walks "mediatek,seninf1" .. "seninf6" and ioremaps
+	 * each one; without all six, seninf_init() bails out early and every
+	 * later SENINF register access dereferences a NULL mapping.  These are
+	 * just 4 KiB windows into the same SENINF block the mainline seninf node
+	 * already describes, so the overlapping unit addresses are expected.
+	 */
+	seninf1: seninf1@1a004000 {
+		compatible = "mediatek,seninf1";
+		reg = <0 0x1a004000 0 0x1000>;
+	};
+
+	seninf2: seninf2@1a005000 {
+		compatible = "mediatek,seninf2";
+		reg = <0 0x1a005000 0 0x1000>;
+	};
+
+	seninf3: seninf3@1a006000 {
+		compatible = "mediatek,seninf3";
+		reg = <0 0x1a006000 0 0x1000>;
+	};
+
+	seninf4: seninf4@1a007000 {
+		compatible = "mediatek,seninf4";
+		reg = <0 0x1a007000 0 0x1000>;
+	};
+
+	seninf5: seninf5@1a008000 {
+		compatible = "mediatek,seninf5";
+		reg = <0 0x1a008000 0 0x1000>;
+	};
+
+	seninf6: seninf6@1a009000 {
+		compatible = "mediatek,seninf6";
+		reg = <0 0x1a009000 0 0x1000>;
+	};
+
 	seninf_top: seninf-top {
 		compatible = "mediatek,seninf_top";
 		reg = <0 0x1a004000 0 0x1000>;
@@ -200,10 +242,10 @@
 };
 
 /*
- * The tree already carries a minimal mediatek,mt6833-seninf stub from the
- * first V4L2 attempt.  The vendor seninf_top driver above is the one that
- * actually programs the mux and CSI for imgsensor, so the stub stays off.
+ * Mainline seninf is the CSI-2 receiver for the V4L2 pipeline; the vendor
+ * seninf_top node above only carries the MCLK/TG clocks for the imgsensor
+ * path.  Enabling this one is what lets camsv3 receive frames.
  */
 &seninf {
-	status = "disabled";
+	status = "okay";
 };

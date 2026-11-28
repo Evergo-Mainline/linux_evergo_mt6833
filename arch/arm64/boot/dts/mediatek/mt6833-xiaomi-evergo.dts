@@ -1924,18 +1924,12 @@
 };
 
 /*
- * Camera bring-up (M1): keep the external camera PMIC (WL2866D) enabled and
- * release the cam0 reset so the sensor rails come up at boot.  WL2866D itself
- * still needs its I2C init; this only validates power/I2C reachability.
+ * GPIO 59 is the WL2866D enable line.  It is owned by the regulator driver
+ * ("en-gpio" in mt6833-evergo-camera.dtsi), so it must NOT be hogged here:
+ * a gpio-hog claims the line at gpiochip registration and the driver's
+ * devm_gpiod_get() then fails with -EBUSY, taking the whole camera PMIC and
+ * every rail that hangs off it down with it.
  */
-&pio {
-	wl2866d_en_hog: wl2866d-en-hog {
-		gpio-hog;
-		gpios = <59 0>;
-		output-high;
-		line-name = "wl2866d-en";
-	};
-};
 
 /* Camera M1: keep the sensor I/O rail (1.8 V) on; vcamio is disabled by default */
 &mt6359_vcamio_ldo_reg {
@@ -1967,6 +1961,14 @@
 	};
 };
 
+/*
+ * Leftover from the first V4L2 attempt.  The sensor is driven by the vendor
+ * imgsensor stack now (see mt6833-evergo-camera.dtsi), so this node must stay
+ * disabled: it is the same 7-bit address the vendor tables use, and an
+ * enabled node here would let a mainline sensor driver claim the device and
+ * drive its reset/MCLK out from under imgsensor.  The node itself has to stay
+ * because mt6833.dtsi's seninf_in1 endpoint points at &s5kjn1_out.
+ */
 &i2c2 {
 	status = "okay";
 	s5kjn1: camera@10 {
@@ -1974,13 +1976,38 @@
 		/* vendor imgsensor tables store the 8-bit address (0x20 >> 1) */
 		reg = <0x10>;
 		reset-gpios = <&pio 54 GPIO_ACTIVE_LOW>;
-		vddio-supply = <&mt6360_ldo2>;
+
+		/*
+		 * Same rails the vendor imgsensor path uses (see
+		 * mt6833-evergo-camera.dtsi).  The WL2866D rails are enabled on
+		 * demand by this driver through the regulator core, so the
+		 * sensor can also be powered without /dev/kd_camera_hw.
+		 */
+		vdda-supply = <&wl2866d_avdd1>;
+		vddd-supply = <&wl2866d_dvdd1>;
+		vddio-supply = <&mt6359_vcamio_ldo_reg>;
+
+		/*
+		 * Use the vendor's proven pinctrl states (they are the ones the
+		 * imgsensor path used to get a 24 MHz MCLK out of the pad), not
+		 * the cam0_mclk_pins/cam0_rst_pins copies in this file.
+		 */
 		pinctrl-names = "default";
-		pinctrl-0 = <&cam0_mclk_pins &cam0_rst_pins>;
-		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+		pinctrl-0 = <&camera_pins_cam0_mclk_2ma &camera_pins_cam0_rst_1>;
+
+		/*
+		 * Index 0 is the MCLK the driver enables by name-less lookup;
+		 * the two CAMSYS gates sit downstream of it in the CMMCLK pad
+		 * path and must be open for the pad to actually toggle.
+		 */
+		clocks = <&topckgen CLK_TOP_CAMTG_SEL>,
+			 <&camsys_main CLK_CAM_M_CAMTG>,
+			 <&camsys_main CLK_CAM_M_SENINF>;
+		clock-names = "xvclk", "camsys_camtg", "camsys_seninf";
 		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
 		assigned-clock-rates = <24000000>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 		status = "okay";
 
 		port {
@@ -1992,13 +2019,17 @@
 	};
 };
 
+/*
+ * Mainline V4L2 capture path:  sensor -> seninf -> camsv3 -> /dev/video.
+ *
+ * These three have to be on together with the s5kjn1 node above; mt6833.dtsi
+ * already carries the endpoint links (seninf_in1 <- &s5kjn1_out and
+ * seninf_out4 -> &camsv3_in), so no media-ctl plumbing is needed to build the
+ * pipeline -- only the formats and the link enable at stream time.
+ *
+ * camraw (CAM_A) stays off: the vendor ISP6S driver owns that block.
+ */
 &mipi_csi_rx {
-	status = "okay";
-};
-
-&seninf {
-	pinctrl-names = "default";
-	pinctrl-0 = <&cam_mipi_sel>;
 	status = "okay";
 };
 
