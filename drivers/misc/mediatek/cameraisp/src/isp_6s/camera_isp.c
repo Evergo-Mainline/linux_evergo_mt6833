@@ -4364,6 +4364,72 @@ static int isp_keep_free_module(unsigned int dev)
 	return held;
 }
 
+/*
+ * ISP_CMD_ION_MAP_PA: map a dma-buf into one ISP module's IOMMU domain and
+ * hand the resulting IOVA back to userspace.
+ *
+ * The vendor driver has no need for this because its HAL gets the IOVA from
+ * MTK's ION. mainline has neither ION nor an equivalent query, so without
+ * this a caller can only hand the CQ block an address it does not own - which
+ * is exactly why every attempt to point CQ_THR0_BASEADDR somewhere failed.
+ * One slot is enough: the bring-up client maps a single descriptor ring.
+ */
+struct isp_mpa_buf {
+	struct dma_buf *buf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+};
+static struct isp_mpa_buf isp_mpa;
+
+static void isp_map_pa_put(void)
+{
+	if (!isp_mpa.sgt)
+		return;
+	dma_buf_unmap_attachment(isp_mpa.attach, isp_mpa.sgt,
+				 DMA_BIDIRECTIONAL);
+	dma_buf_detach(isp_mpa.buf, isp_mpa.attach);
+	dma_buf_put(isp_mpa.buf);
+	memset(&isp_mpa, 0, sizeof(isp_mpa));
+}
+
+static int isp_map_pa(struct ISP_DEV_ION_NODE_STRUCT *n)
+{
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	struct dma_buf *buf;
+
+	if (n->devNode >= ISP_DEV_NODE_NUM || !isp_devs[n->devNode].dev)
+		return -EINVAL;
+	if (n->memID <= 0)
+		return -EINVAL;
+
+	isp_map_pa_put();
+
+	buf = dma_buf_get(n->memID);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	attach = dma_buf_attach(buf, isp_devs[n->devNode].dev);
+	if (IS_ERR(attach)) {
+		dma_buf_put(buf);
+		return PTR_ERR(attach);
+	}
+	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt)) {
+		dma_buf_detach(buf, attach);
+		dma_buf_put(buf);
+		return PTR_ERR(sgt);
+	}
+
+	isp_mpa.buf = buf;
+	isp_mpa.attach = attach;
+	isp_mpa.sgt = sgt;
+
+	n->dma_pa = sg_dma_address(sgt->sgl);
+	n->size = sg_dma_len(sgt->sgl);
+	return 0;
+}
+
 static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 {
 	int Ret = 0;
@@ -5843,6 +5909,25 @@ static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 		}
 		Ret = Cmd == ISP_ION_IMPORT ? isp_keep_import(&IonNode) :
 					      isp_keep_free(&IonNode);
+	} break;
+	case ISP_ION_MAP_PA:
+	case ISP_ION_UNMAP_PA: {
+		struct ISP_DEV_ION_NODE_STRUCT IonNode;
+
+		if (copy_from_user(&IonNode, (void __user *)Param,
+				   sizeof(IonNode))) {
+			Ret = -EFAULT;
+			break;
+		}
+		if (Cmd == ISP_ION_MAP_PA) {
+			Ret = isp_map_pa(&IonNode);
+			if (!Ret && copy_to_user((void __user *)Param, &IonNode,
+						 sizeof(IonNode)))
+				Ret = -EFAULT;
+		} else {
+			isp_map_pa_put();
+			Ret = 0;
+		}
 	} break;
 	case ISP_ION_FREE_BY_HWMODULE: {
 		unsigned int module;
