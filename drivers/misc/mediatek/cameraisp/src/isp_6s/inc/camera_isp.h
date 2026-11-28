@@ -33,6 +33,13 @@ extern void mt_irq_set_polarity(unsigned int irq, unsigned int polarity);
 #define ISP_MAGIC               'k'
 
 #define UNI_A_BASE_HW   0x1A003000 // lafiteEP_Todo: must remove
+/*
+ * CAMSYS_TOP holds the clock gates (CG_CON/SET/CLR at +0x0000..+0x0008) and,
+ * from +0x4000, the SENINF block - the MIPI CSI-2 receiver whose TG is what
+ * gives CAM_A its frame start.  The vendor driver never mmaps it, so it was
+ * missing from the whitelist below.
+ */
+#define CAMSYS_BASE_HW  0x1A000000
 #define CAM_A_BASE_HW   0x1A030000
 #define CAM_B_BASE_HW   0x1A050000
 #define CAM_C_BASE_HW   0x1A070000
@@ -52,6 +59,7 @@ extern void mt_irq_set_polarity(unsigned int irq, unsigned int polarity);
 //#define GPIO_BASE_HW    0x102D0000
 
 #define ISP_REG_RANGE           (0x8000)
+#define CAMSYS_REG_RANGE        (0x10000)
 #define ISPSV_REG_RANGE         (0x1000)
 #define USERKEY_STR_LEN          32
 

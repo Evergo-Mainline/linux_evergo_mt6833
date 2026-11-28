@@ -6563,6 +6563,14 @@ static int ISP_mmap(struct file *pFile, struct vm_area_struct *pVma)
 	 */
 
 	switch (pfn) {
+	case CAMSYS_BASE_HW:
+		if (length > CAMSYS_REG_RANGE) {
+			LOG_NOTICE("range err:mod:0x%x len:0x%x RANGE:0x%x\n",
+				  (unsigned int)pfn, (unsigned int)length,
+				   (unsigned int)CAMSYS_REG_RANGE);
+			return -EAGAIN;
+		}
+		break;
 	case CAM_A_BASE_HW:
 	case CAM_B_BASE_HW:
 	case CAM_C_BASE_HW:

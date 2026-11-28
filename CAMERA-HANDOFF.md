@@ -2535,3 +2535,104 @@ tree yet.
 So the next step is not another register combination. It is either porting a
 sensor driver so CAM_A's TG can be started, or accepting that the ISP can only
 be exercised end-to-end once a sensor exists.
+
+## 8t. Reading the ISP register file without flashing anything
+
+`reboot bootloader` on the serial console does **not** reliably reach LK's
+fastboot any more: three attempts rebooted straight back into Alpine, and so
+did a `bootonce-bootloader` command written into the Android BCB at offset 0 of
+`misc` (`/dev/sdc1`). That made every kernel tweak cost a physical power cycle,
+so the work moved to a path that needs no boot image at all.
+
+### rpoke
+
+`mt6833-port/build/tools/rpoke.c` (plus `start.S`) is a 3144-byte static
+aarch64 binary with **no libc** - it only issues raw syscalls. It is small
+enough to push over the 115200 console:
+
+```
+stty -echo
+: > /tmp/b64
+printf %s <200 base64 chars> >> /tmp/b64      # repeated, 21 times
+stty echo
+base64 -d /tmp/b64 > /sbin/rpoke && chmod +x /sbin/rpoke
+```
+
+`/sbin/rpoke r PHYS [N]` dumps N words, `/sbin/rpoke w PHYS VAL` writes one.
+It goes through **`/dev/mem` mmap**, not read(): `dd if=/dev/mem` returns
+nothing for these windows even with `CONFIG_STRICT_DEVMEM=y` (which only
+fences System RAM), but `mmap` works. Keep a copy in `/sbin`, not `/tmp` -
+`/tmp` is tmpfs and the upload is lost on reboot.
+
+### The CAMSYS window, measured
+
+With `isp6s` holding the module open (`pwr 7 1` in the background), so the
+CAMSYS bus clock is on:
+
+```
+0x1a000000  0007de3a     CAMSYS_REG_CG_CON    <- the exact value the vendor
+                                                driver prints at close
+0x1a000010  0000001b
+0x1a000014  00000b24
+0x1a000018  00000014
+0x1a00001c  00000b24
+0x1a004008  32100000     }
+0x1a004010  03020100     } SENINF, readable and stable
+0x1a004014  00000004     }
+```
+
+So the ISP6S CCF path really does leave the internal gates shut:
+`ISP_EnableClock()` enables the 18 DT clocks but never writes `CG_CLR`,
+because that only happens under `EP_NO_CLKMGR` (see 8s).
+
+**Writing the gate register works, but only with the exact mask.** Writing
+`0xffffffff` to `CG_CLR` (0x1a000008) put the block into a state where every
+register read back 0 and `CG_CON` read `0x12345678`; it did not recover until
+the next reboot. Writing the observed mask does what it should:
+
+```
+CG_CON  0x1a000000        = 0x0007de3a
+w 0x1a000008 0x0007de3a
+CG_CON  0x1a000000        = 0x00000000     <- all internal gates open
+```
+
+That gives userspace a way to open the internal gates that the driver's CCF
+path leaves closed - without touching the kernel.
+
+### The MT6833 SENINF has no TG at the ISP7.1 offset
+
+`mtk_cam-seninf-hw_phy_3_0.c` puts the TG at `if_base + 0x0f00 + 0x1000*i`
+(so 0x1a004f00 for the first interface, `TM_CTL` at +0x8). On MT6833 that
+address is dead - writes do not stick even with the gates open:
+
+```
+w 0x1a004f08 0x00000001   -> reads back 00000000
+w 0x1a004f0c 0x03e80fa0   -> reads back 00000000
+```
+
+Together with `grep -r TESTMDL` finding nothing in either the 4.14 or the 6.6
+vendor tree, the ISP7.1-style **SENINF test-pattern generator does not look
+like it exists on this part**. The VS generator to look for is the CAM's own
+TG (`CAM_REG_TG_SEN_MODE` 0x1f00, `CAM_REG_TG_VF_CON` 0x1f04), which needs a
+real MIPI stream from SENINF.
+
+### Sensor sources are obtainable after all
+
+`SantiPT007/kernel_xiaomi_mt6833` @ `camellia-6.6` contains
+`kernel_device_modules-6.6/drivers/misc/mediatek/imgsensor/src/`, and with
+`common/v1` checked out it ships real sensor subdrivers -
+`aladdin_ov02b1b`, `aladdin_ov08d10`, `aladdin_ov50d40`, `atom_imx355`,
+`atom_ov50d40`, `atom_s5k5e9yx04`, `gc05a2_mipi_raw`, `hi5022q_mipi_raw23618`.
+That is the MT6833 sibling of the ISP6S driver this tree already carries, so
+porting a sensor is a known quantity rather than a hope.
+
+Ready-made SENINF offsets for this part, from
+`imgsensor/src/isp6s/seninf/seninf_impl.c` and `mt6853/seninf/seninf_irq.c`:
+
+```
+SENINF_CAM_MUX_CTRL_0..3   0x0400 0x0404 0x0408 0x040c
+SENINF_CAM_MUX0_OPT        0x0420
+SENINF_CAM_MUX0_CHK_CTL_0  0x0500
+SENINF_CAM_MUX0_CHK_CTL_1  0x0504
+CSI2 / irq status          0x0ac8   (relative to each 0x1000 seninf instance)
+```
