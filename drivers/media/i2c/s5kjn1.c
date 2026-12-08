@@ -61,10 +61,20 @@ static const s64 s5kjn1_link_freq_menu[] = {
 	S5KJN1_LINK_FREQ_700MHZ,
 };
 
-/* List of supported formats to cover horizontal and vertical flip controls */
+/*
+ * List of supported formats to cover horizontal and vertical flip controls.
+ *
+ * The index is (vflip ? 2 : 0) | (hflip ? 1 : 0), so entry 0 is the unflipped
+ * phase and the other three follow from mirroring it:
+ *
+ *   0 GRBG -> hflip gives RGGB, vflip gives BGGR, both give GRBG again
+ *
+ * GRBG, not GBRG: with GBRG declared the red and blue channels came out
+ * swapped -- an orange object showed up blue in GNOME Snapshot's preview.
+ */
 static const u32 s5kjn1_mbus_formats[] = {
-	MEDIA_BUS_FMT_SGRBG10_1X10,	MEDIA_BUS_FMT_SRGGB10_1X10,
-	MEDIA_BUS_FMT_SBGGR10_1X10,	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SGRBG8_1X8,	MEDIA_BUS_FMT_SRGGB8_1X8,
+	MEDIA_BUS_FMT_SBGGR8_1X8,	MEDIA_BUS_FMT_SGRBG8_1X8,
 };
 
 struct s5kjn1_reg_list {
@@ -115,6 +125,7 @@ struct s5kjn1 {
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *rotation;
 	struct v4l2_ctrl *pixel_rate;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
@@ -2039,6 +2050,19 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
 	},
 };
 
+/*
+ * Number of modes advertised to userspace.
+ *
+ * Only 4080x3072 is exposed.  The 8160x6144 entry is the sensor's
+ * full-resolution remosaic mode: it is larger than CAMSV's maximum window
+ * (IMG_MAX_WIDTH/HEIGHT = 5376x4032) and libcamera picks the largest
+ * advertised size for a processed stream, so it chose that mode and the
+ * capture node then clamped it -- "Unable to configure capture in
+ * 8160x6144-GBRG (got 5376x4032-GBRG)".  That mode has never been validated
+ * on this capture path, so it is kept in the table but not advertised.
+ */
+#define S5KJN1_NUM_MODES	1
+
 static int s5kjn1_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct s5kjn1 *s5kjn1 = container_of(ctrl->handler, struct s5kjn1,
@@ -2114,7 +2138,7 @@ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
 	struct v4l2_fwnode_device_properties props;
 	int ret;
 
-	v4l2_ctrl_handler_init(ctrl_hdlr, 9);
+	v4l2_ctrl_handler_init(ctrl_hdlr, 10);
 
 	s5kjn1->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &s5kjn1_ctrl_ops,
 					V4L2_CID_LINK_FREQ,
@@ -2122,6 +2146,23 @@ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
 					0, s5kjn1_link_freq_menu);
 	if (s5kjn1->link_freq)
 		s5kjn1->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	/*
+	 * Mounting rotation.  With the phone held upright the preview came out
+	 * rotated 90 degrees counter-clockwise, so the module sits rotated
+	 * relative to the device's natural orientation.
+	 *
+	 * libcamera's CameraSensor looks this control up by id and takes its
+	 * *default* value, then turns it into properties::Rotation and the
+	 * mounting orientation used by computeTransform().  Without the control
+	 * it logs "Rotation control not available, default to 0 degrees" and
+	 * every application draws the stream sideways.
+	 */
+	s5kjn1->rotation = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+					     V4L2_CID_CAMERA_SENSOR_ROTATION,
+					     0, 270, 90, 90);
+	if (s5kjn1->rotation)
+		s5kjn1->rotation->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	pixel_rate = s5kjn1_freq_to_pixel_rate(s5kjn1_link_freq_menu[0]);
 	s5kjn1->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &s5kjn1_ctrl_ops,
@@ -2344,7 +2385,7 @@ static int s5kjn1_set_pad_format(struct v4l2_subdev *sd,
 	const struct s5kjn1_mode *mode;
 
 	mode = v4l2_find_nearest_size(s5kjn1_supported_modes,
-				      ARRAY_SIZE(s5kjn1_supported_modes),
+				      S5KJN1_NUM_MODES,
 				      width, height,
 				      fmt->format.width, fmt->format.height);
 
@@ -2401,7 +2442,7 @@ static int s5kjn1_enum_frame_size(struct v4l2_subdev *sd,
 {
 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
 
-	if (fse->index >= ARRAY_SIZE(s5kjn1_supported_modes))
+	if (fse->index >= S5KJN1_NUM_MODES)
 		return -EINVAL;
 
 	if (fse->code != s5kjn1_get_format_code(s5kjn1))
