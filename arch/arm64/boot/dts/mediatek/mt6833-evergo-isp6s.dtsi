@@ -112,6 +112,17 @@
 	camsys_rawa_legacy: camsys_rawa_legacy@1a04f000 {
 		compatible = "mediatek,camsys_rawa_legacy";
 		reg = <0 0x1a04f000 0 0x1000>;
+                /*
+                 * The CAMSYS RAWA wrapper sits in front of CAM_A's data path:
+                 * ISP_EnableClock() clears CAMSYS_RAWA_REG_CG_CLR alongside the
+                 * main CAMSYS gates whenever CAM_A is powered.  Without a larb
+                 * here ISP_add_device_link() logs "find no larb" and the SMI
+                 * side of that wrapper is never linked, which leaves CAM_A
+                 * configured but unable to move pixels: the TG runs and VS
+                 * arrives, yet IMGO never writes a byte even after replaying
+                 * the vendor's full 8192-register snapshot.
+                 */
+                mediatek,larb = <&smi_larb16>;
 	};
 
 	cam2_legacy: cam2_legacy@1a050000 {

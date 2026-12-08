@@ -2038,11 +2038,21 @@
 };
 
 /*
- * CAM_A raw is owned by the vendor ISP6S driver (cam1_legacy@1a030000, see
- * mt6833-evergo-isp6s.dtsi), which is the only code that can arm a CAMCQ
- * thread. The mainline driver sits on the same 0x1a030000 block and the same
- * GIC SPI 320, so the two cannot both be enabled: whichever probes second
- * loses request_irq with -EBUSY.
+ * CAM_A raw is owned by the vendor ISP6S driver (cam1_legacy@1a030000).
+ * camraw is disabled here and cam1_legacy is enabled at the end of this file;
+ * both claim 0x1a030000 and GIC SPI 320, so exactly one may be on.
+ *
+ * camraw started out as a driver that replayed a captured vendor register
+ * program by hand, because the vendor CQ descriptor ring looked empty in the
+ * first dumps.  It is not: reading the ring through /proc/isp_mem after
+ * extending the truncated 32-bit IOVA with the m4u list shows real 8-byte
+ * {ctrl, iova} descriptors, and the vendor driver knows how to drive all of
+ * this (CQ threads, TG, DMA bases, CCU handshake) without us re-deriving it.
+ *
+ * The ISP6S driver is already built into this kernel:
+ *   CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT -> mtk_camera_isp_6s.o
+ *   src/isp_6s/camera_isp.o, compatible "mediatek,cam1_legacy"
+ * so the only thing missing was the DT status.
  */
 &camraw {
         status = "disabled";
@@ -2075,3 +2085,11 @@
 /* Vendor ISP6S camera nodes (CAM_A raw / CAMCQ path). */
 #include "mt6833-evergo-isp6s.dtsi"
 #include "mt6833-evergo-camera.dtsi"
+
+/*
+ * Hand CAM_A to the vendor ISP6S driver; camraw is disabled above.  Both
+ * claim 0x1a030000 and GIC SPI 320, so exactly one may be enabled.
+ */
+&cam1_legacy {
+        status = "okay";
+};
