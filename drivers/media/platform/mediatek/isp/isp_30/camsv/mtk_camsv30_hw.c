@@ -77,7 +77,22 @@ static void fmt_to_sparams(u32 mbus_fmt, struct mtk_cam_sparams *sparams)
 		sparams->w_factor = 1;
 		sparams->module_en_pak = 0x4;
 		sparams->fmt_sel = 0x0;
-		sparams->pak = 0x7;
+		/*
+		 * PAK must keep the golden vendor value 0x48 here.
+		 *
+		 * This field, not FMT_SEL, is what decides how the engine packs
+		 * the samples.  It used to be overwritten with the placeholder 0x7
+		 * (a value with no vendor reference behind it), and with that the
+		 * DMA kept emitting 16-bit words holding RAW10 shifted left by six
+		 * bits -- measured: every even byte a multiple of 64 and every
+		 * 16-bit sample a multiple of 64, max >> 6 = 582.  Reading that as
+		 * one byte per pixel yields a stream where only the top two bits of
+		 * each sample survive.
+		 *
+		 * 0x48 is what the stock Android dump has in 0x04c, and it is the
+		 * value the earlier working 8-bit capture ran with.
+		 */
+		sparams->pak = 0x48;
 		/*
 		 * 0x0807, not the 0x000b the wider formats use.  This is the only
 		 * stride-format field in the whole driver with a vendor reference:
@@ -364,6 +379,21 @@ static void mt6833_camsv_replay(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 	mtk_camsv30_abs_write(cam_dev, 0x0434, h - 1U);
 	mtk_camsv30_abs_write(cam_dev, 0x0438, sparams->imgo_stride | bpl);
 
+		/*
+		 * The replay table was captured from a stream running in the
+		 * engine's 8-bit mode -- it carries 0x014 = 0 and 0x04c = 0x48,
+		 * which is exactly why the DMA delivered one byte per pixel even
+		 * though the media bus said 10 bits.  The geometry writes just
+		 * above already come from the negotiated format, so the pixel
+		 * format has to follow it as well; otherwise every consumer reads
+		 * the buffer as 16-bit samples and pairs up neighbouring pixels.
+		 *
+		 * Offsets are absolute: FMT_SEL lives at 0x014 and PAK at 0x04c in
+		 * this block's map (the same numbers the Android dump uses).
+		 */
+		mtk_camsv30_abs_write(cam_dev, 0x0014, sparams->fmt_sel);
+		mtk_camsv30_abs_write(cam_dev, 0x004c, sparams->pak);
+
 	/*
 	 * 0x0168 encodes (width << 16) | (height + 1).  The captured value
 	 * 0x027c0bf1 is (636 << 16) | 3057, and leaving it there while the
@@ -378,10 +408,11 @@ static void mt6833_camsv_replay(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 			      ((w * sparams->w_factor) << 16) | (h + 1));
 
 dev_info(cam_dev->dev,
-		 "vendor-exact CAMSV replay: %u registers, 0x030=%08x 0x04c=%08x 0x438=%08x\n",
+		 "vendor-exact CAMSV replay: %u registers, 0x014=%08x 0x04c=%08x 0x030=%08x 0x438=%08x\n",
 		 (unsigned int)ARRAY_SIZE(mt6833_pdaf_prog),
-		 mtk_camsv30_abs_read(cam_dev, 0x030),
+		 mtk_camsv30_abs_read(cam_dev, 0x014),
 		 mtk_camsv30_abs_read(cam_dev, 0x04c),
+		 mtk_camsv30_abs_read(cam_dev, 0x030),
 		 mtk_camsv30_abs_read(cam_dev, 0x0438));
 }
 
@@ -447,6 +478,11 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 	struct mtk_cam_sparams sparams;
 
 	fmt_to_sparams(mbus_fmt, &sparams);
+
+	dev_info(cam_dev->dev,
+		 "setup: mbus=0x%04x w=%u h=%u bpl=%u fmt_sel=%08x pak=%08x mstride=%08x\n",
+		 mbus_fmt, w, h, bpl, sparams.fmt_sel, sparams.pak,
+		 sparams.imgo_stride);
 
 	if (pm_runtime_get_sync(cam_dev->dev) < 0) {
 		dev_err(cam_dev->dev, "failed to get pm_runtime\n");
@@ -1278,6 +1314,26 @@ static int mtk_camsv30_dbg_peek_show(struct seq_file *s, void *unused)
 	seq_printf(s, "imgo_base=%08x module_en=%08x\n",
 		   mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_BASE_ADDR),
 		   mtk_camsv30_read(cam_dev, CAMSV_MODULE_EN));
+
+	/*
+	 * The 0x0500 bank is a second DMA window in this block.  The golden
+	 * vendor table only ever writes its FIFO/burst fields (0x051c, 0x052c,
+	 * 0x0530, 0x0534, 0x053c) and never a base address, so an engine fed
+	 * from here would DMA to whatever those registers happen to hold.  That
+	 * is a candidate for the recurring
+	 *   mtk-iommu: fault ... iova=0xfe000012 ... (larb=0 port=6) write
+	 * which only appears while streaming and corrupted kernel memory
+	 * badly enough to produce "Bad page map" in the soft IPA process.
+	 */
+	seq_printf(s, "bank2=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		   mtk_camsv30_abs_read(cam_dev, 0x0500),
+		   mtk_camsv30_abs_read(cam_dev, 0x0504),
+		   mtk_camsv30_abs_read(cam_dev, 0x0508),
+		   mtk_camsv30_abs_read(cam_dev, 0x050c),
+		   mtk_camsv30_abs_read(cam_dev, 0x0510),
+		   mtk_camsv30_abs_read(cam_dev, 0x0514),
+		   mtk_camsv30_abs_read(cam_dev, 0x0518),
+		   mtk_camsv30_abs_read(cam_dev, 0x051c));
 
 	if (!cam_dev->dummy.fhaddr || !cam_dev->dummy_size) {
 		seq_puts(s, "no dummy buffer (run VIDIOC_REQBUFS first)\n");

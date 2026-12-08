@@ -138,7 +138,7 @@ static int mtk_cam_init_state(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_state *sd_state)
 {
 	static const struct v4l2_mbus_framefmt def_format = {
-		.code = MEDIA_BUS_FMT_SGRBG10_1X10,
+		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
 		.width = IMG_DEF_WIDTH,
 		.height = IMG_DEF_HEIGHT,
 		.field = V4L2_FIELD_NONE,
