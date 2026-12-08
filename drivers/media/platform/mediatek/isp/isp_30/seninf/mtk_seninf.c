@@ -859,6 +859,40 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 	{ 0x2ae0, 0x00020000 },
 	{ 0x2af8, 0x00ff0000 },
 	{ 0x2afc, 0x00070007 },
+	/*
+	 * Lane deskew / settle table (CSI2 block + 0x104..0x118).
+	 *
+	 * These four are the only registers in the whole SENINF window that the
+	 * vendor sets while streaming and this driver never wrote at all.  The
+	 * same four values appear identically on every one of the six SENINF
+	 * instances in a live snapshot, i.e. they are generic MIPI receiver
+	 * initialisation rather than anything port specific, which is why they
+	 * can be applied here alongside the rest of the CSI2 block.
+	 */
+	{ 0x2b04, 0x2e2d2c2b },
+	{ 0x2b08, 0x1f1d192f },
+	{ 0x2b0c, 0x00002422 },
+	{ 0x2b18, 0x12121212 },
+	/*
+	 * Mux 0 extended configuration (0x0d00 block + 0x40 / 0xa0 / 0xa4 /
+	 * 0xf0).  Present on stock only for mux 0 and mux 1 -- the two muxes
+	 * that are actually enabled -- and mux 0's words differ from mux 1's,
+	 * so they are per-mux state rather than more common initialisation.
+	 */
+	/*
+	 * mux0 frame geometry / beat configuration.  These three are set by
+	 * stock only when it actually starts streaming (they read 0 while the
+	 * camera is closed), and the capture this table came from had the two
+	 * upper ones wrong: 0x0d40 was 0x00010001 and 0x0da0 was 0xc5604600.
+	 * A live streaming dump of the same board reads 0x00020002 and
+	 * 0x40004000, with 0x0da4 holding the frame's pixel count
+	 * (0x00bf4000 = 4080 * 3072).  With the stale pair the mux never
+	 * pushes anything, so the consumer only ever sees VS/SOF.
+	 */
+	{ 0x0d40, 0x00020002 },
+	{ 0x0da0, 0x40004000 },
+	{ 0x0da4, 0x00bf4000 },
+	{ 0x0df0, 0x00ff0000 },
 };
 
 #define MT6833_TOP_MUX_CTRL	0x0010
@@ -868,6 +902,61 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 #define MT6833_CAM_MUX_CHK1	0x0504
 #define MT6833_CSI2_CTRL	0x2210
 #define MT6833_CSI2_BLOCK	0x2a00
+
+/*
+ * Drive the sensor's *second* virtual channel the way the stock stack does.
+ *
+ * The S5KJN1 emits two streams on one 4-lane link: VC0 / DT 0x2b (RAW10,
+ * 4080x3072) and VC1 / DT 0x30 (byte-wide, 636x3056, PDAF metadata).  Android
+ * fans them out in the SENINF crossbar to two consumers - cammux0 -> CAM_A
+ * for the image and cammux5 -> CAMSV (0x1a092000) for the metadata - and the
+ * CAMSV side is the only one we have a complete, known-working reference for.
+ * So mux1 and cammux5 are programmed from the live Android snapshot instead of
+ * being disabled.
+ *
+ * The captured values, all absolute offsets from the SENINF base:
+ *
+ *   mux0   0d00=00000001 0d04=001f0208 0d10=80000000
+ *          0d20=0c000ff0 0d28=01fd0000 0d30=0c000ff0
+ *   mux1   1d00=00000001 1d04=001f0209 1d10=80000000 1d18=00000004
+ *          1d20=0bf0027c 1d28=004f0000 1d30=0bf0027b 1d34=0000027b
+ *
+ * i.e. mux1 is mux0 with the source selector one higher (0x09 vs 0x08), one
+ * extra register, and its window set to 636x3056.
+ *
+ *   cammux  0404=07060104 (cammux5 <- 1)  0434=00300103 (VC1, DT 0x30)
+ *           0550=00000002 0554=0bf0027c 0558=0bf0027c
+ *
+ * Note the check window packs height<<16 | width, which is why cammux5 reads
+ * 0x0bf0027c and cammux0 0x0c000ff0.
+ *
+ * Why the default is 0 (main image).  Routing cammux5 at the PDAF stream is
+ * what the vendor stack does, but it makes CAMSV's TG geometry -- which the
+ * driver takes from the V4L2 negotiation, 4080x3072 -- disagree with the
+ * stream that actually arrives, 636x3056.  A TG whose programmed line width
+ * is 6.4x the real one can never fill a line, so it never completes a frame,
+ * no frame-end event is raised and IMGO stays idle.  That one mismatch was
+ * the entire "frames never end" mystery.
+ *
+ * Measured with cammux5 <- mux0: 0x1a8 walks the full 0x00bf4000
+ * (12,533,760 = 4080*3072), 0x1ac reads back as (4080<<16)|3072, and both
+ * wrap every frame -- the first real frame cadence this port has seen.
+ */
+static bool mt6833_pdaf_mux __read_mostly = false;
+module_param(mt6833_pdaf_mux, bool, 0644);
+MODULE_PARM_DESC(mt6833_pdaf_mux,
+		 "Route cammux5/mux1 to the sensor's VC1 PDAF stream like the vendor stack (default: 0 = main image via mux0/VC0)");
+/*
+ * The CSI2 receiver sits at 0x0a00 inside its own SENINF instance, so these
+ * are offsets from input->base.  MT6833_CSI2_BLOCK above is instance 2's
+ * *absolute* offset (0x2000 + 0x0a00); adding it to input->base as well, as
+ * an earlier revision did, put the whole receiver programming at 0x4a00 --
+ * SENINF instance 4, whose window reads all zero in a live Android streaming
+ * dump.  Instance 2 was then configured twice, once correctly by the golden
+ * table and once at an address the vendor never touches.
+ */
+#define MT6833_CSI2_CTRL_OFF	0x0210
+#define MT6833_CSI2_OFF		0x0a00
 #define MT6833_MUX_CTRL		0x0d00
 #define MT6833_MUX_CTRL_1	0x0d04
 #define MT6833_CAMSV_CAMMUX	5
@@ -895,20 +984,33 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 		writel(mt6833_seninf_golden[gi].val,
 		       priv->base + mt6833_seninf_golden[gi].off);
 
+	/*
+	 * The TOP mux routing is left exactly as the golden table programmed
+	 * it.  mtk_seninf_top_mux_setup() never runs on MT6833 (this function
+	 * returns early from mtk_seninf_start()), so an earlier revision
+	 * re-applied "mux%u <- seninf %u" here by hand.  A live Android dump
+	 * taken while the S5KJN1 was streaming shows 0x0008 = 0x32100000, i.e.
+	 * the same value the golden table already writes, and 0x0010 =
+	 * 0x03020202, which this driver also writes after the snapshot.  The
+	 * hand-written field therefore only made the hardware differ from the
+	 * vendor stack (0x32100002) without changing any routing, and it has
+	 * been removed.
+	 */
+
 	/* CSI2 receiver (golden values from the vendor HAL). */
-	writel(1, ifb + MT6833_CSI2_CTRL);
-	writel(0x0000000f, ifb + MT6833_CSI2_BLOCK + 0x00);
-	writel(0x001f0036, ifb + MT6833_CSI2_BLOCK + 0x04);
-	writel(0, ifb + MT6833_CSI2_BLOCK + 0x08);
-	writel(0x00000106, ifb + MT6833_CSI2_BLOCK + 0x10);
-	writel(0x002b0011, ifb + MT6833_CSI2_BLOCK + 0x20);
-	writel(0x00300111, ifb + MT6833_CSI2_BLOCK + 0x24);
-	writel(0x00000100, ifb + MT6833_CSI2_BLOCK + 0x60);
-	writel(0x00000200, ifb + MT6833_CSI2_BLOCK + 0x64);
-	writel(0x00000400, ifb + MT6833_CSI2_BLOCK + 0x68);
-	writel(0x00000800, ifb + MT6833_CSI2_BLOCK + 0x6c);
-	writel(readl(ifb + MT6833_CSI2_BLOCK + 0xe0) | (1 << 17),
-	       ifb + MT6833_CSI2_BLOCK + 0xe0);
+	writel(1, ifb + MT6833_CSI2_CTRL_OFF);
+	writel(0x0000000f, ifb + MT6833_CSI2_OFF + 0x00);
+	writel(0x001f0036, ifb + MT6833_CSI2_OFF + 0x04);
+	writel(0, ifb + MT6833_CSI2_OFF + 0x08);
+	writel(0x00000106, ifb + MT6833_CSI2_OFF + 0x10);
+	writel(0x002b0011, ifb + MT6833_CSI2_OFF + 0x20);
+	writel(0x00300111, ifb + MT6833_CSI2_OFF + 0x24);
+	writel(0x00000100, ifb + MT6833_CSI2_OFF + 0x60);
+	writel(0x00000200, ifb + MT6833_CSI2_OFF + 0x64);
+	writel(0x00000400, ifb + MT6833_CSI2_OFF + 0x68);
+	writel(0x00000800, ifb + MT6833_CSI2_OFF + 0x6c);
+	writel(readl(ifb + MT6833_CSI2_OFF + 0xe0) | (1 << 17),
+	       ifb + MT6833_CSI2_OFF + 0xe0);
 	writel(readl(ifb + 0x0200) | 0x1, ifb + 0x0200);
 
 	/*
@@ -987,39 +1089,64 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	 * intact and change one thing at a time.
 	 */
 	writel(0x03020100, priv->base + MT6833_CAM_MUX_CTRL);
-	/* cammux5 follows whichever mux the driver actually allocated. */
-	writel(0x07060000 | (u32)(mux_id & 0xf) << 8 | 0x04,
-	       priv->base + MT6833_CAM_MUX_CTRL + 4);
+	if (mt6833_pdaf_mux) {
+		/* Vendor crossbar: cammux5 <- 1, everyone else keeps its source. */
+		writel(0x07060104, priv->base + MT6833_CAM_MUX_CTRL + 4);
+	} else {
+		/* cammux5 follows whichever mux the driver actually allocated. */
+		writel(0x07060000 | (u32)(mux_id & 0xf) << 8 | 0x04,
+		       priv->base + MT6833_CAM_MUX_CTRL + 4);
+	}
 	writel(0x0b0a0908, priv->base + MT6833_CAM_MUX_CTRL + 8);
 	writel(0x0f0e0d0c, priv->base + MT6833_CAM_MUX_CTRL + 12);
 	writel(0x0000e021, priv->base + 0x0410);
 
-	/* cammux0 (-> CAM_A) and cammux5 (-> CAMSV): VC0, RAW10, our size. */
+	/* cammux0 (-> CAM_A): VC0, RAW10, our size. */
 	writel(0x002b0003, priv->base + MT6833_CAM_MUX_OPT);
-	writel(0x002b0003, priv->base + MT6833_CAM_MUX_OPT + 4 * k);
+	/*
+	 * cammux5 (-> CAMSV): high half 0x0030 is the data type, bit 8 of the
+	 * low half marks VC1.  Vendor, or our own VC0/RAW10 window.
+	 */
+	writel(mt6833_pdaf_mux ? 0x00300103 : 0x002b0003,
+	       priv->base + MT6833_CAM_MUX_OPT + 4 * k);
 	writel(0x00000002, priv->base + MT6833_CAM_MUX_CHK0);
 	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1);
-	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1 + 4);
+	writel(mt6833_pdaf_mux ? 0x0bf0027c : 0x0c000ff0,
+	       priv->base + MT6833_CAM_MUX_CHK1 + 4);
 	writel(0x00000002, priv->base + MT6833_CAM_MUX_CHK0 + 0x10 * k);
-	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k);
-	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k + 4);
+	writel(mt6833_pdaf_mux ? 0x0bf0027c : 0x0c000ff0,
+	       priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k);
+	writel(mt6833_pdaf_mux ? 0x0bf0027c : 0x0c000ff0,
+	       priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k + 4);
 
 	/*
 	 * Note on 0x1d00: that address is not a "mirror" of the mux block, it
 	 * is mux1's own register window (the vendor stride is 0x0d00 + 0x1000
 	 * * i, and 0x1d00 + 0x1a004000 = 0x1a005d00).  On stock it is the mux
 	 * that feeds cammux5/CAMSV, configured with SRC_SEL 9 rather than 8,
-	 * i.e. it watches the sensor's second virtual channel.  We only drive
-	 * VC0, so it stays disabled here instead of being fed a stream that
-	 * never arrives.
+	 * i.e. it watches the sensor's second virtual channel.
 	 */
-	if (mux->base != priv->base + 0x1d00)
+	if (mt6833_pdaf_mux) {
+		/* Vendor mux1: same shape as mux0, selector +1, 636x3056. */
+		writel(0x00000001, priv->base + 0x1d00);
+		writel(0x001f0209, priv->base + 0x1d04);
+		writel(0x80000000, priv->base + 0x1d10);
+		writel(0x00000004, priv->base + 0x1d18);
+		writel(0x0bf0027c, priv->base + 0x1d20);
+		writel(0x004f0000, priv->base + 0x1d28);
+		writel(0x0bf0027b, priv->base + 0x1d30);
+		writel(0x0000027b, priv->base + 0x1d34);
+		dev_info(priv->dev,
+			 "mt6833 pdaf mux: mux1 on, cammux5 <- 1 (VC1/DT 0x30 636x3056), 0x1d04=%08x\n",
+			 readl(priv->base + 0x1d04));
+	} else if (mux->base != priv->base + 0x1d00) {
 		writel(0x00000000, priv->base + 0x1d00);
+	}
 
 	dev_info(priv->dev,
 		 "mt6833 start: port %u intf %u mux %u cammux %u csi2=%08x\n",
 		 port, input->seninf_id, mux_id, k,
-		 readl(ifb + MT6833_CSI2_BLOCK));
+		 readl(ifb + MT6833_CSI2_OFF));
 }
 
 static void mtk_seninf_start(struct mtk_seninf *priv,
@@ -1775,6 +1902,148 @@ static const struct file_operations mtk_seninf_dump_fops = {
 	.llseek = default_llseek,
 };
 
+/*
+ * CSI-2 receiver state, read from input->base rather than priv->base.
+ *
+ * The CSI-2 programming goes through mtk_seninf_input_write(), i.e.
+ * input->base + reg, where input->base is priv->base + 0x1000 * seninf_id.
+ * The "dump" file reads priv->base, and this block aliases every 4 KiB, so a
+ * dump taken there reports the wrong window and says nothing about whether
+ * packets are actually arriving.  Reading through input->base is what makes
+ * INT_STATUS and the debug port meaningful.
+ */
+static ssize_t mtk_seninf_csi2_read(struct file *file, char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct mtk_seninf *priv = file->private_data;
+	char buf[640];
+	size_t room = count < sizeof(buf) ? count : sizeof(buf);
+	int n = 0, i, k;
+
+	if (*ppos)
+		return 0;
+
+	for (i = 0; i < SENINF_MAX_NUM_INPUTS; i++) {
+		struct mtk_seninf_input *in = &priv->inputs[i];
+
+		if (!in->base)
+			continue;
+		n += scnprintf(buf + n, sizeof(buf) - n,
+			       "in%d id=%u ctl=%08x int_en=%08x int_st=%08x dgb_sel=%08x\n",
+			       i, in->seninf_id,
+			       readl(in->base + SENINF_CSI2_CTL),
+			       readl(in->base + SENINF_CSI2_INT_EN),
+			       readl(in->base + SENINF_CSI2_INT_STATUS),
+			       readl(in->base + SENINF_CSI2_DGB_SEL));
+		for (k = 0; k < 16 && n < (int)sizeof(buf) - 16; k += 2)
+			n += scnprintf(buf + n, sizeof(buf) - n,
+				       "  a%02x=%08x a%02x=%08x\n",
+				       0x00 + k * 4,
+				       readl(in->base + 0xa00 + k * 4),
+				       0x04 + k * 4,
+				       readl(in->base + 0xa00 + k * 4 + 4));
+	}
+	if (!n)
+		return 0;
+	if (n > (int)room)
+		n = room;
+	if (copy_to_user(ubuf, buf, n))
+		return -EFAULT;
+	*ppos += n;
+	return n;
+}
+
+static const struct file_operations mtk_seninf_csi2_fops = {
+	.open = simple_open,
+	.read = mtk_seninf_csi2_read,
+	.llseek = default_llseek,
+};
+
+/*
+ * muxfix: runtime A/B switch for the SENINF mux front-end fields.
+ *
+ * mtk_seninf_start() returns early on MT6833, so neither
+ * mtk_seninf_mux_setup() nor mtk_seninf_top_mux_setup() ever runs and the mux
+ * keeps whatever the vendor snapshot left in it.  mtk_seninf_mt6833_start()
+ * now re-applies the TOP mux routing itself; this file exists so that the FIFO
+ * push/flush fields can be toggled without another flash:
+ *
+ *	cat  /sys/kernel/debug/mtk-seninf/muxfix   # what is programmed now
+ *	echo 1 > .../muxfix                        # apply the generic FIFO setup
+ *	echo 0 > .../muxfix                        # back to the snapshot values
+ */
+static void mtk_seninf_muxfix_apply(struct mtk_seninf *priv, bool on)
+{
+	struct mtk_seninf_mux *mux = &priv->muxes[0];
+	u32 before = mtk_seninf_mux_read(mux, SENINF_MUX_CTRL);
+
+	if (on) {
+		mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, FIFO_FULL_WR_EN, 2);
+		mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, FIFO_FLUSH_EN, 0x1b);
+		mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, FIFO_PUSH_EN, 0x1f);
+	} else {
+		mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, FIFO_FULL_WR_EN, 0);
+		mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, FIFO_FLUSH_EN, 0);
+		mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, FIFO_PUSH_EN, 0);
+	}
+
+	dev_info(priv->dev, "muxfix: mux%u ctrl %#010x -> %#010x (on=%d)\n",
+		 mux->mux_id, before,
+		 mtk_seninf_mux_read(mux, SENINF_MUX_CTRL), on);
+}
+
+static ssize_t mtk_seninf_muxfix_read(struct file *file, char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct mtk_seninf *priv = file->private_data;
+	struct mtk_seninf_mux *mux = &priv->muxes[0];
+	char buf[192];
+	int n;
+
+	if (*ppos)
+		return 0;
+
+	n = scnprintf(buf, sizeof(buf),
+		      "mux%u ctrl=%#010x ctrl1=%#010x topmux=%#010x\n",
+		      mux->mux_id,
+		      mtk_seninf_mux_read(mux, SENINF_MUX_CTRL),
+		      readl(priv->base + MT6833_MUX_CTRL_1),
+		      readl(priv->base + SENINF_TOP_MUX_CTRL));
+	if (n > (int)count)
+		n = count;
+	if (copy_to_user(ubuf, buf, n))
+		return -EFAULT;
+	*ppos += n;
+	return n;
+}
+
+static ssize_t mtk_seninf_muxfix_write(struct file *file,
+				       const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct mtk_seninf *priv = file->private_data;
+	char buf[16];
+	unsigned int on;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (sscanf(buf, "%x", &on) != 1)
+		return -EINVAL;
+
+	mtk_seninf_muxfix_apply(priv, on != 0);
+	return count;
+}
+
+static const struct file_operations mtk_seninf_muxfix_fops = {
+	.open = simple_open,
+	.read = mtk_seninf_muxfix_read,
+	.write = mtk_seninf_muxfix_write,
+	.llseek = default_llseek,
+};
+
 static ssize_t mtk_seninf_stream_write(struct file *file,
 				      const char __user *ubuf,
 				      size_t count, loff_t *ppos)
@@ -1885,6 +2154,10 @@ static int seninf_probe(struct platform_device *pdev)
 			    &mtk_seninf_poke_fops);
 	debugfs_create_file("dump", 0400, priv->dbg, priv,
 			    &mtk_seninf_dump_fops);
+	debugfs_create_file("csi2", 0400, priv->dbg, priv,
+			    &mtk_seninf_csi2_fops);
+	debugfs_create_file("muxfix", 0644, priv->dbg, priv,
+			    &mtk_seninf_muxfix_fops);
 	debugfs_create_file("stream", 0200, priv->dbg, priv,
 			    &mtk_seninf_stream_fops);
 	if (!ret)
