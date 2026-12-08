@@ -40,6 +40,15 @@ extern void mt_irq_set_polarity(unsigned int irq, unsigned int polarity);
  * missing from the whitelist below.
  */
 #define CAMSYS_BASE_HW  0x1A000000
+/*
+ * CAMSYS RAWA wrapper.  ISP_EnableClock() clears CAMSYS_RAWA_REG_CG_CLR
+ * alongside the main CAMSYS gates whenever CAM_A is powered, so this block
+ * is part of CAM_A's data path.  Exposed through ISP_mmap so userspace can
+ * read its gate state while debugging: CAM_A configured correctly (vendor
+ * 8192-register snapshot replayed) still fails to have IMGO write anything,
+ * and this is the last layer nobody has looked at.
+ */
+#define CAMSYS_RAWA_BASE_HW 0x1A04F000
 #define CAM_A_BASE_HW   0x1A030000
 #define CAM_B_BASE_HW   0x1A050000
 #define CAM_C_BASE_HW   0x1A070000

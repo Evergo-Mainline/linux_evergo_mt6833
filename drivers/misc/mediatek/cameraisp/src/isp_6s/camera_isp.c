@@ -2942,6 +2942,15 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 	case ISP_CAM_C_IDX:
 		regBase = ISP_CAM_C_BASE;
 		break;
+	case ISP_CAM_A_INNER_IDX:
+		regBase = ISP_CAM_A_INNER_BASE;
+		break;
+	case ISP_CAM_B_INNER_IDX:
+		regBase = ISP_CAM_B_INNER_BASE;
+		break;
+	case ISP_CAM_C_INNER_IDX:
+		regBase = ISP_CAM_C_INNER_BASE;
+		break;
 	case ISP_CAMSV0_IDX:
 		regBase = ISP_CAMSV0_BASE;
 		break;
@@ -2972,7 +2981,19 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 		goto EXIT;
 	}
 
-	if (regBase < ISP_CAMSV0_BASE)
+	/*
+	 * Comparing ioremap() cookie addresses against ISP_CAMSV0_BASE only
+	 * works while the CAMSV nodes have probed: when they have not, the
+	 * base is NULL, the test is false and CAM_A/B/C silently drop to a
+	 * 4 KB window, which makes every offset past 0xfff fail.  The module
+	 * index is what the check actually means.
+	 */
+	if ((pReg->module == ISP_CAM_A_IDX) ||
+	    (pReg->module == ISP_CAM_B_IDX) ||
+	    (pReg->module == ISP_CAM_C_IDX) ||
+	    (pReg->module == ISP_CAM_A_INNER_IDX) ||
+	    (pReg->module == ISP_CAM_B_INNER_IDX) ||
+	    (pReg->module == ISP_CAM_C_INNER_IDX))
 		ispRange = ISP_REG_RANGE;
 	else
 		ispRange = PAGE_SIZE;
@@ -3041,7 +3062,6 @@ static int ISP_WriteRegToHw(struct ISP_REG_STRUCT *pReg, unsigned int Count)
 		LOG_NOTICE("%s pReg is null.\n", __func__);
 		return -EFAULT;
 	}
-
 	switch (pReg->module) {
 	case ISP_CAM_A_IDX:
 		regBase = ISP_CAM_A_BASE;
@@ -3051,6 +3071,15 @@ static int ISP_WriteRegToHw(struct ISP_REG_STRUCT *pReg, unsigned int Count)
 		break;
 	case ISP_CAM_C_IDX:
 		regBase = ISP_CAM_C_BASE;
+		break;
+	case ISP_CAM_A_INNER_IDX:
+		regBase = ISP_CAM_A_INNER_BASE;
+		break;
+	case ISP_CAM_B_INNER_IDX:
+		regBase = ISP_CAM_B_INNER_BASE;
+		break;
+	case ISP_CAM_C_INNER_IDX:
+		regBase = ISP_CAM_C_INNER_BASE;
 		break;
 	case ISP_CAMSV0_IDX:
 		regBase = ISP_CAMSV0_BASE;
@@ -3093,7 +3122,16 @@ static int ISP_WriteRegToHw(struct ISP_REG_STRUCT *pReg, unsigned int Count)
 	if (dbgWriteReg)
 		LOG_DBG("- E.\n");
 
-	if (regBase < ISP_CAMSV0_BASE)
+	/* Same reasoning as ISP_ReadReg(): key off the module, not off a
+	 * NULL ioremap() cookie belonging to a CAMSV node that never
+	 * probed.
+	 */
+	if ((pReg->module == ISP_CAM_A_IDX) ||
+	    (pReg->module == ISP_CAM_B_IDX) ||
+	    (pReg->module == ISP_CAM_C_IDX) ||
+	    (pReg->module == ISP_CAM_A_INNER_IDX) ||
+	    (pReg->module == ISP_CAM_B_INNER_IDX) ||
+	    (pReg->module == ISP_CAM_C_INNER_IDX))
 		ispRange = ISP_REG_RANGE;
 	else
 		ispRange = PAGE_SIZE;
@@ -6568,6 +6606,15 @@ static int ISP_mmap(struct file *pFile, struct vm_area_struct *pVma)
 			LOG_NOTICE("range err:mod:0x%x len:0x%x RANGE:0x%x\n",
 				  (unsigned int)pfn, (unsigned int)length,
 				   (unsigned int)CAMSYS_REG_RANGE);
+			return -EAGAIN;
+		}
+		break;
+	case CAMSYS_RAWA_BASE_HW:
+		/* One 4 KiB page, same shape as the CAMSV windows below. */
+		if (length > PAGE_SIZE) {
+			LOG_NOTICE("range err:mod:0x%x len:0x%lx RANGE:0x%lx\n",
+				  (unsigned int)pfn, length,
+				   (unsigned long)PAGE_SIZE);
 			return -EAGAIN;
 		}
 		break;
