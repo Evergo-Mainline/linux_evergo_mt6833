@@ -1472,12 +1472,26 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 	if (mtk_seninf_pad_is_source(priv, fmt->pad))
 		return 0;
 
-	/* Propagate the format to the corresponding source pad. */
-	format = v4l2_subdev_state_get_format(state, fmt->pad, fmt->stream);
-	if (!format)
-		return -EINVAL;
+	/*
+	 * Propagate the format to the source pads.
+	 *
+	 * SENINF cannot process pixels, so every source pad carries exactly the
+	 * sink pad's format.  This used to "propagate" by re-fetching fmt->pad
+	 * and assigning the same value again -- a no-op -- which left pads
+	 * nb_inputs..nb_inputs+nb_outputs-1 stuck at SENINF_DEFAULT_BUS_FMT
+	 * (SGRBG10_1X10, 0x300a).  A consumer that reads the format off the
+	 * source pad feeding its capture node therefore saw RAW10 no matter what
+	 * the sensor reported: libcamera asked the video node for BA10 /
+	 * 16 bits per pixel even with the sensor advertising an 8-bit code.
+	 */
+	for (unsigned int pad = priv->conf->nb_inputs;
+	     pad < priv->conf->nb_inputs + priv->conf->nb_outputs; ++pad) {
+		format = v4l2_subdev_state_get_format(state, pad, fmt->stream);
+		if (!format)
+			return -EINVAL;
 
-	*format = fmt->format;
+		*format = fmt->format;
+	}
 
 	return 0;
 }

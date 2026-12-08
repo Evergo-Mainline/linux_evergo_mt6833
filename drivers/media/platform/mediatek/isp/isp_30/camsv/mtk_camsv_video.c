@@ -147,34 +147,24 @@ static bool mtk_cam_dev_find_fmt(const struct mtk_cam_vdev_desc *desc,
 }
 
 /*
- * MT6833's CAMSV emits one byte per pixel regardless of how the format is
- * described.  Measured with 4080-wide RAW10 and IMGO_STRIDE = 8160: the
- * engine wrote exactly 4080 bytes into each 8160-byte block and left the
- * other 4080 untouched, so only 12.5 MB of the 25 MB buffer was ever used
- * and IMGO raised an error on every frame.
+ * Derived straight from the negotiated format's bpp.
  *
- * Describing that as "16 bits per pixel" makes bpl 8160, which is what the
- * stride register then says, and the mismatch shows up as a hole after
- * every line.  Using one byte per pixel instead makes bpl = width, the
- * image size = width*height, and the data contiguous.
- *
- * The capture really is 8-bit -- the low two bits of RAW10 are gone -- so
- * this only fixes the stride bookkeeping, it does not recover precision.
+ * An earlier revision forced bpp = 8 for 10/12-bit Bayer on MT6833 because
+ * the engine was measured writing exactly one byte per pixel, leaving half of
+ * each 8160-byte line untouched.  That was a symptom, not a property of the
+ * block: on MT6833 CAMSV_FMT_SEL was never reprogrammed and stayed at the
+ * golden table's 8-bit value.  With FMT_SEL following the negotiated format
+ * the DMA writes a full 16-bit sample per pixel again, so bpl has to follow
+ * bpp.
  */
 static void calc_bpl_size_pix_mp(const struct mtk_cam_format_info *fmtinfo,
-				 struct v4l2_pix_format_mplane *pix_mp,
-				 bool packed8)
+                                 struct v4l2_pix_format_mplane *pix_mp)
 {
-	unsigned int bpp = fmtinfo->bpp;
-	unsigned int bpl;
-	unsigned int i;
+        unsigned int bpp = fmtinfo->bpp;
+        unsigned int bpl;
+        unsigned int i;
 
-	if (packed8 && bpp == 16 &&
-	    fmtinfo->code >= MEDIA_BUS_FMT_SBGGR10_1X10 &&
-	    fmtinfo->code <= MEDIA_BUS_FMT_SRGGB12_1X12)
-		bpp = 8;
-
-	bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 2);
+        bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 2);
 
 	for (i = 0; i < pix_mp->num_planes; ++i) {
 		pix_mp->plane_fmt[i].bytesperline = bpl;
@@ -213,7 +203,7 @@ static void mtk_cam_dev_load_default_fmt(struct mtk_cam_dev *cam)
 
 	vdev->fmtinfo = mtk_cam_format_info_by_fourcc(fmt->pixelformat);
 
-	calc_bpl_size_pix_mp(vdev->fmtinfo, fmt, cam->mt6833);
+ calc_bpl_size_pix_mp(vdev->fmtinfo, fmt);
 }
 
 /* -----------------------------------------------------------------------------
@@ -551,9 +541,10 @@ static int mtk_cam_vidioc_querycap(struct file *file, void *fh,
 static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 				   struct v4l2_fmtdesc *f)
 {
-	struct mtk_cam_video_device *vdev = file_to_mtk_cam_video_device(file);
-	const struct mtk_cam_format_info *fmtinfo;
-	unsigned int i;
+        struct mtk_cam_dev *cam = video_drvdata(file);
+        struct mtk_cam_video_device *vdev = file_to_mtk_cam_video_device(file);
+        const struct mtk_cam_format_info *fmtinfo;
+        unsigned int i;
 
 	/* If mbus_code is not set enumerate all supported formats. */
 	if (!f->mbus_code) {
@@ -564,6 +555,9 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 		f->pixelformat = vdev->desc->fmts[f->index];
 		f->flags = 0;
 
+		dev_dbg(cam->dev,
+			"enum_fmt: mbus=0000 idx=%u -> fourcc=%08x\n",
+			f->index, f->pixelformat);
 		return 0;
 	}
 
@@ -575,17 +569,27 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 		return -EINVAL;
 
 	fmtinfo = mtk_cam_format_info_by_code(f->mbus_code);
-	if (!fmtinfo)
+	if (!fmtinfo) {
+		dev_info(cam->dev,
+			 "enum_fmt: mbus=%04x idx=%u -> no entry\n",
+			 f->mbus_code, f->index);
 		return -EINVAL;
+	}
 
 	for (i = 0; i < vdev->desc->num_fmts; ++i) {
 		if (vdev->desc->fmts[i] == fmtinfo->fourcc) {
 			f->pixelformat = fmtinfo->fourcc;
 			f->flags = 0;
+			dev_info(cam->dev,
+				 "enum_fmt: mbus=%04x idx=%u -> fourcc=%08x\n",
+				 f->mbus_code, f->index, f->pixelformat);
 			return 0;
 		}
 	}
 
+	dev_info(cam->dev,
+		 "enum_fmt: mbus=%04x -> fourcc=%08x not in stream_out_fmts\n",
+		 f->mbus_code, fmtinfo->fourcc);
 	return -EINVAL;
 }
 
@@ -618,7 +622,13 @@ static int mtk_cam_vidioc_try_fmt(struct file *file, void *fh,
 	pix_mp->num_planes = cam->conf->enableFH ? 2 : 1;
 
 	fmtinfo = mtk_cam_format_info_by_fourcc(pix_mp->pixelformat);
-	calc_bpl_size_pix_mp(fmtinfo, pix_mp, cam->mt6833);
+calc_bpl_size_pix_mp(fmtinfo, pix_mp);
+	dev_info(cam->dev,
+		 "try_fmt: fourcc=%08x code=0x%04x bpp=%u %ux%u bpl=%u sizeimage=%u\n",
+		 pix_mp->pixelformat, fmtinfo->code, fmtinfo->bpp,
+		 pix_mp->width, pix_mp->height,
+		 pix_mp->plane_fmt[0].bytesperline,
+		 pix_mp->plane_fmt[0].sizeimage);
 
 	/* Constant format fields */
 	pix_mp->colorspace = V4L2_COLORSPACE_SRGB;
