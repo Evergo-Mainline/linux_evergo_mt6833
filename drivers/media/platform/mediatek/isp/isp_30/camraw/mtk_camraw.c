@@ -17,6 +17,9 @@
 #include <linux/delay.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
+#include <linux/iommu.h>
+
+#include "mt6833_cam_a_golden.h"
 
 #define CAMRAW_W 4080
 #define CAMRAW_H 3072
@@ -35,6 +38,15 @@ struct camraw_dev {
 	unsigned int last_st;		/* last CTL_RAW_INT_STATUS the ISR read */
 	unsigned int last_st2;	/* last CTL_RAW_INT6_STATUSX the ISR read */
 	unsigned int last_noack;	/* entries where st==0 && st2==0 */
+	/* Frame-end evidence.  Counted in the ISR only: 0x0104 is W1C and
+	 * 0x0108 read-to-clear, so a polling read destroys exactly the status
+	 * it is looking for.
+	 */
+	unsigned int p1_vs_cnt;		/* INT1 bit0  VS */
+	unsigned int p1_sof_cnt;	/* INT1 bit6  SOF */
+	unsigned int p1_hw_cnt;		/* INT1 bit14 HW_PASS1_DON_ST */
+	unsigned int p1_sw_cnt;		/* INT1 bit16 SW_PASS1_DON_ST */
+	unsigned int swp1_last;		/* last value written to 0x0080 */
 	unsigned int cq_armed;
 	unsigned int cq_started;
 	unsigned int cq_wr;     /* descriptor slots written by cqfill */
@@ -50,6 +62,7 @@ struct camraw_dev {
 	dma_addr_t phys;
 	void __iomem *larb16;	/* 0x1a00f000: IMGO = port 0, CQI_R1 = port 2 */
 	void __iomem *camsys_rawa;	/* 0x1a04f000: CAM_A (RAWA) clock gates */
+	void __iomem *inner;	/* 0x1a038000: CAM_A inner page (TG shadow) */
 	unsigned int cs_off, cs_n;	/* camsysdump window, camsys_main */
 	unsigned int ra_off, ra_n;	/* rawadump window, camsys_rawa */
 	int gce_send_ret;	/* last mbox_send_message() result */
@@ -134,23 +147,63 @@ static const struct file_operations camraw_frame_fops = {
 #define CAM_REG_INT6_STATUSX	0x0158
 #define CAM_REG_INT5_STATUS	0x0144
 #define CAM_REG_INT2_STATUS	0x0114
+#define CAM_REG_INT3_STATUS	0x0124
+#define CAM_REG_INT4_STATUS	0x0134
 #define CAM_REG_RAW_INT_STATUS	0x0104
 #define CAM_REG_IMGO_ERR	0x4068
+#define CAM_REG_RAW_INT_EN	0x0100
+#define CAM_REG_CTL_SW_PASS1_DONE 0x0080
+#define CAM_REG_CTL_SW_SUB_CTL	0x0084
+#define CAM_REG_TG_FRMSIZE_ST	0x1f38
 #define CAM_REG_DMA_CQ_CNT	0x40ac
 #define CAM_REG_TG_INTER_ST	0x1f3c
+
+/*
+ * The INT1 status bits that answer "did a frame end".  Names are from the
+ * mt6853 vendor header (inc/cam_regs.h, "CAM interrupt status").
+ *
+ * MT6833 has BOTH a hardware and a software PASS1_DONE.  That matters: ISP7.1
+ * (mt6895) only has the software one, so its rule "FRAME_DONE is raised only
+ * from SW_PASS1_DON_ST" cannot be assumed to hold here.
+ */
+#define CAMRAW_INT1_VS		BIT(0)	/* VS_INT_ST */
+#define CAMRAW_INT1_SOF		BIT(6)	/* SOF_INT_ST */
+#define CAMRAW_INT1_HW_P1_DONE	BIT(14)	/* HW_PASS1_DON_ST */
+#define CAMRAW_INT1_SW_P1_DONE	BIT(16)	/* SW_PASS1_DON_ST */
 
 static irqreturn_t mtk_camraw_irq(int irq, void *data)
 {
 	struct camraw_dev *cr = data;
 	unsigned int st = readl(cr->regs + CAM_REG_RAW_INT_STATUS);
 	unsigned int st2 = readl(cr->regs + CAM_REG_INT6_STATUSX);
+	unsigned int i2 = readl(cr->regs + CAM_REG_INT2_STATUS);
+	unsigned int i3 = readl(cr->regs + CAM_REG_INT3_STATUS);
+	unsigned int i4 = readl(cr->regs + CAM_REG_INT4_STATUS);
+	unsigned int i5 = readl(cr->regs + CAM_REG_INT5_STATUS);
+	unsigned int i6 = readl(cr->regs + CAM_REG_INT6_STATUS);
 	unsigned int seen = (st << 16) | (st2 & 0xffff);
 	int i, noval = 1;
 
 	cr->irq_count++;
 	cr->last_st = st;
 	cr->last_st2 = st2;
-	if (!st && !st2)
+	if (st & CAMRAW_INT1_VS)
+		cr->p1_vs_cnt++;
+	if (st & CAMRAW_INT1_SOF)
+		cr->p1_sof_cnt++;
+	if (st & CAMRAW_INT1_HW_P1_DONE)
+		cr->p1_hw_cnt++;
+	if (st & CAMRAW_INT1_SW_P1_DONE)
+		cr->p1_sw_cnt++;
+	/* The IRQ line is shared by every status bank.  A source we never
+	 * read stays asserted and turns the handler into an interrupt storm:
+	 * replay enables six banks but only 0x104/0x158 used to be acked,
+	 * which produced ~45 million unserviced interrupts and starved CMDQ
+	 * and everything else.  The golden table also enables INT3 (0x120) and
+	 * INT4 (0x130), which the vendor ISR reads as dmaiStatus/dropStatus, so
+	 * they are acked here too.
+	 */
+	if (!st && !st2 && !i2 && !i3 && !i4 && !i5 && !i6)
 		cr->last_noack++;
 
 	if (cr->cq_armed == 1 && (st & 0x1)) {
@@ -193,6 +246,16 @@ static irqreturn_t mtk_camraw_irq(int irq, void *data)
 		writel(st, cr->regs + CAM_REG_RAW_INT_STATUS);
 	if (st2)
 		writel(st2, cr->regs + CAM_REG_INT6_STATUSX);
+	if (i2)
+		writel(i2, cr->regs + CAM_REG_INT2_STATUS);
+	if (i3)
+		writel(i3, cr->regs + CAM_REG_INT3_STATUS);
+	if (i4)
+		writel(i4, cr->regs + CAM_REG_INT4_STATUS);
+	if (i5)
+		writel(i5, cr->regs + CAM_REG_INT5_STATUS);
+	if (i6)
+		writel(i6, cr->regs + CAM_REG_INT6_STATUS);
 	return IRQ_HANDLED;
 }
 
@@ -364,6 +427,544 @@ static const struct file_operations camraw_rawa_fops = {
 	.open = camraw_rawa_open,
 	.read = seq_read,
 	.write = camraw_rawa_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/*
+ * replay -- write the captured vendor CAM_A program, then start the ISP.
+ *
+ * Two separate actions on purpose: '1' only writes the register program,
+ * 's' pulses CTL_START in it.  Writing the program without starting lets the
+ * readback be checked first, and starting an unprogrammed ISP is meaningless.
+ *
+ * DMA enable (CTL_DMA_EN / CTL_DMA2_EN) is deliberately not part of the
+ * table: the DMA base addresses belong to the vendor HAL and are not
+ * replayed, so enabling the DMA engines here would point them at address 0.
+ * Enable those explicitly once the bases have been set with a real buffer.
+ */
+static unsigned int camraw_replay_n;
+
+/*
+ * ISP6S CQ descriptor, captured from the vendor ring while the stock camera
+ * streamed (see ispdbg-cap/cq_ring.txt):
+ *
+ *	0000 18050004  fd1b5004     write 6 values to 0x0004, values at 0xfd1b5004
+ *	0000 18010040  fd1b5040     write 2 values to 0x0040
+ *	0000 18020048  fd1b5048     write 3 values to 0x0048
+ *	0000 18000054  fd1b5054     write 1 value  to 0x0054
+ *
+ * so:
+ *	ctrl[15:0]  = register offset low half
+ *	ctrl[24:16] = count - 1
+ *	ctrl[26:25] = type (0 = write)
+ *	ctrl[31:27] = address bits [20:16], 3 for the CAM_A page
+ *	iova        = 32-bit address of `count` consecutive u32 values
+ *
+ * The earlier attempts used 12 bytes {ctrl, u64 iova} (MT6895) and 8 bytes
+ * {ctrl, value} (value inline); both are wrong here, which is why the engine
+ * reported CQ_THR0_DONE without ever writing a register.
+ */
+struct mt6833_cq_desc8 {
+	u32 ctrl;
+	u32 iova;
+} __packed;
+
+#define CQ_SHADOW_OFF	0x1000	/* value table, after the descriptor array */
+
+/*
+ * IMGO / DMA setup, copied field by field from a vendor CAM_A dump taken
+ * while the stock stack was recording video.
+ *
+ * The golden table never carried these: every *_BASE_ADDR entry was skipped
+ * when it was generated, and the whole 0x48xx block was absent, so IMGO was
+ * being driven with whatever reset values happened to be there.  The vendor
+ * reads
+ *
+ *	4820 base    (rotates every frame, low bits land on stride multiples)
+ *	4828 84000400
+ *	482c 0a27    <- XSIZE is 2599, NOT 5099 for 4080x3072 RAW10
+ *	4830 0bff / 0   <- YSIZE 3071 in photo, 0 in video mode
+ *	4834 13f0    <- 5104, the real line stride
+ *	4838 80000600
+ *	483c 03000300
+ *	0014 0bf785  <- CTL_DMA_EN, all channels
+ *	0018 00000308  <- CTL_DMA2_EN
+ */
+static void camraw_imgo_setup(struct camraw_dev *cr)
+{
+	writel(0x84000400, cr->regs + 0x4828);	/* DRS */
+	writel(0x00000a27, cr->regs + 0x482c);	/* XSIZE = 2599 */
+	writel(0x00000bff, cr->regs + 0x4830);	/* YSIZE = 3071 */
+	writel(0x000013f0, cr->regs + 0x4834);	/* stride 5104 */
+	writel(0x80000600, cr->regs + 0x4838);
+	writel(0x03000300, cr->regs + 0x483c);
+	wmb();
+	writel((u32)cr->phys, cr->regs + 0x4820);	/* IMGO base */
+	wmb();
+	writel(0x000bf785, cr->regs + 0x14);	/* CTL_DMA_EN */
+	writel(0x00000308, cr->regs + 0x18);	/* CTL_DMA2_EN */
+	wmb();
+	dev_info(cr->dev,
+		 "imgo: base=%pad xs=0x%x ys=0x%x dma_en=%08x\n",
+		 &cr->phys, readl(cr->regs + 0x482c),
+		 readl(cr->regs + 0x4830), readl(cr->regs + 0x14));
+}
+
+/*
+ * MT6895 mtk_cam-raw.c apply_cq():
+ *
+ *   "Break the CQ chicken-and-egg: the CQ table programs CMOS_EN/VF_CON,
+ *    but the CQ only executes at a TG frame start -- which never comes
+ *    while the TG is dead."
+ *
+ * They raise CMOS_EN / TG_VFDATA_EN on base *and* base_inner before the
+ * first apply.  Our replay table carries the vendor's live values already
+ * (SEN_MODE=0x00016001, VF_CON=0x00000001, both BIT(0) set), so the outer
+ * page looks enabled while the frame counter still never moves -- which is
+ * what the inner page is for.
+ */
+static void camraw_tg_enable(struct camraw_dev *cr)
+{
+	u32 sen, vf;
+
+	sen = readl(cr->regs + 0x1f00) | BIT(0);	/* TG_SEN_MODE_CMOS_EN */
+	vf = readl(cr->regs + 0x1f04) | BIT(0);	/* TG_VFDATA_EN */
+	writel(sen, cr->regs + 0x1f00);
+	writel(vf, cr->regs + 0x1f04);
+	if (cr->inner) {
+		writel(sen, cr->inner + 0x1f00);
+		writel(vf, cr->inner + 0x1f04);
+	}
+	dev_info(cr->dev, "tg: SEN_MODE=%08x VF_CON=%08x inner SEN_MODE=%08x\n",
+		 readl(cr->regs + 0x1f00), readl(cr->regs + 0x1f04),
+		 cr->inner ? readl(cr->inner + 0x1f00) : 0);
+}
+
+static ssize_t camraw_replay_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	struct camraw_dev *cr = m->private;
+	unsigned int i;
+	char c;
+
+	if (count < 1)
+		return count;
+	if (get_user(c, ubuf))
+		return -EFAULT;
+
+	switch (c) {
+	case '1':
+		for (i = 0; i < (unsigned int)MT6833_CAM_A_GOLDEN_NUM; i++)
+			writel(mt6833_cam_a_golden[i].val,
+			       cr->regs + mt6833_cam_a_golden[i].off);
+		camraw_replay_n = i;
+		/* Mirror the TG block into the inner page as well. */
+		if (cr->inner)
+			writel(readl(cr->regs + 0x1f10),
+			       cr->inner + 0x1f10);
+		camraw_tg_enable(cr);
+		camraw_imgo_setup(cr);
+		dev_info(cr->dev,
+			 "replay: %u registers written, CTL_EN=%08x\n",
+			 camraw_replay_n, readl(cr->regs + 0x04));
+		break;
+	case 'i':
+	case 'I':
+		camraw_imgo_setup(cr);
+		break;
+	case 's':
+	case 'S':
+		camraw_tg_enable(cr);
+		writel(0, cr->regs + 0x74);
+		writel(1, cr->regs + 0x74);
+		dev_info(cr->dev, "replay: CTL_START pulsed, START_ST=%08x\n",
+			 readl(cr->regs + 0x78));
+		break;
+	case 'c':
+	case 'C':
+		writel(0, cr->regs + 0x74);
+		dev_info(cr->dev, "replay: CTL_START cleared\n");
+		break;
+	default:
+		return -EINVAL;
+	}
+	return count;
+}
+
+static int camraw_replay_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+
+	seq_printf(s, "golden=%u applied=%u\n",
+		   (unsigned int)MT6833_CAM_A_GOLDEN_NUM, camraw_replay_n);
+	seq_printf(s, "CTL_EN=%08x CTL_DMA_EN=%08x START_ST=%08x INT_STATUS=%08x\n",
+		   readl(cr->regs + 0x04), readl(cr->regs + 0x14),
+		   readl(cr->regs + 0x78), readl(cr->regs + 0x104));
+	seq_printf(s, "TG_SEN_MODE=%08x TG_VF_CON=%08x TG_PATH_CFG=%08x\n",
+		   readl(cr->regs + 0x1f00), readl(cr->regs + 0x1f04),
+		   readl(cr->regs + 0x1f10));
+	/* 0x1f3c is the TG frame counter: on ISP6S START_ST stays 0 even while
+	 * the vendor streams, so this is the only usable liveness signal.
+	 */
+	seq_printf(s, "TG_CNT=%08x IMGO_BASE=%08x XS=%x YS=%x STRIDE=%x\n",
+		   readl(cr->regs + 0x1f3c), readl(cr->regs + 0x4820),
+		   readl(cr->regs + 0x482c), readl(cr->regs + 0x4830),
+		   readl(cr->regs + 0x4834));
+	if (cr->inner)
+		seq_printf(s, "inner SEN_MODE=%08x VF_CON=%08x\n",
+			   readl(cr->inner + 0x1f00),
+			   readl(cr->inner + 0x1f04));
+	return 0;
+}
+
+static int camraw_replay_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_replay_show, inode->i_private);
+}
+
+static const struct file_operations camraw_replay_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_replay_open,
+	.read = seq_read,
+	.write = camraw_replay_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/*
+ * cqgold -- build a real CQ descriptor ring out of the captured vendor
+ * program and arm CAM_A's thread 0 with it.
+ *
+ * CTL_START (0x74) bit 0 is CQ_THR0_START: on ISP6S the ISP is started by
+ * running a command-queue thread, so writing the register file directly (what
+ * replay does) is not enough on its own.  cqfill, the node built for the
+ * earlier attempt, emitted 8-byte {addr, value} pairs; that encoding was a
+ * guess and every ring built from it was ignored.
+ *
+ * The layout below comes from the vendor composer libccd.so, recovered on
+ * MT6895 and confirmed there against an Android apply trace:
+ *
+ *   struct mt6833_cq_desc { u32 ctrl; u64 iova; } __packed;      (12 bytes)
+ *     ctrl[15:0]  register address bits [15:0]
+ *     ctrl[24:16] value count minus one        (runs of up to 511 registers)
+ *     ctrl[26:25] descriptor type, 3 = end of table
+ *     ctrl[31:27] register address bits [20:16]
+ *   descriptors grow up from the start of the buffer, the u32 values are
+ *   packed down from its end, each descriptor's iova pointing at the first
+ *   of its own values.
+ *
+ * The command queue adds 0x1a000000 to the encoded address, so a CAM_A
+ * register at offset N is encoded as 0x030000 + N: bits [20:16] = 3 and
+ * bits [15:0] = N, which holds because N never exceeds 0x7fff here.
+ */
+struct mt6833_cq_desc {
+	u32 ctrl;
+	u64 iova;
+} __packed;
+
+#define MT6833_CQ_MAX_VALUES	511
+#define MT6833_CQ_TYPE_END	0x06000000
+#define MT6833_CQ_ADDR_HI	3u
+
+/*
+ * Registers that must never be replayed through the command queue.
+ *
+ * The golden table is a dump of the vendor's register file, so it also holds
+ * things that are not programming at all:
+ *
+ *  - status / read-only registers.  Writing them is at best a no-op, and
+ *    0x4068 (IMGO_ERR_STAT) is write-1-to-clear, so a replay can erase a real
+ *    error before anyone looks at it.
+ *  - the command queue's own registers.  A ring that rewrites CQ_EN or
+ *    CQ_THR0_CTL while the engine is running it is undefined.
+ *  - DMA addresses.  The table header deliberately omits every *_BASE_ADDR,
+ *    but 0x4878 (IMGO_FH_SPARE_2, which carries a copy of the IMGO base)
+ *    still holds the vendor IOVA 0xec9fd000 -- the same address that was
+ *    filtered out at 0x4820.  Paired with 0x40bc, which enables the
+ *    frame-header DMA, replaying it points the FH engine at an address that
+ *    is not mapped in mainline's IOMMU.
+ */
+static bool camraw_cqgold_skip(u32 off)
+{
+	switch (off) {
+	/* status / read-only */
+	case 0x0104: case 0x0108: case 0x0154: case 0x0158:
+	case 0x1f38: case 0x1f3c:
+	case 0x4068: case 0x40a0: case 0x40a4: case 0x40ac: case 0x40b4:
+	/* the command queue itself */
+	case 0x0074: case 0x0078: case 0x007c:
+	case 0x0200: case 0x0204: case 0x0208:
+	case 0x0210: case 0x0214: case 0x0218: case 0x021c:
+	/* DMA / frame-header addresses (vendor IOVAs) */
+	case 0x4808: case 0x4820: case 0x484c: case 0x4878:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int camraw_cqgold_build(struct camraw_dev *cr)
+{
+	struct mt6833_cq_desc8 *d = cr->buf;
+	u8 *base = cr->buf;
+	u32 *vals = (u32 *)(base + CQ_SHADOW_OFF);
+	u32 *vend = (u32 *)(base + CAMRAW_SIZE);
+	unsigned int i = 0, nv = 0, skipped = 0;
+	const unsigned int n = (unsigned int)MT6833_CAM_A_GOLDEN_NUM;
+
+	while (i < n) {
+		unsigned int j, k, cnt;
+
+		if (camraw_cqgold_skip(mt6833_cam_a_golden[i].off)) {
+			skipped++;
+			i++;
+			continue;
+		}
+
+		/* Coalesce into runs of consecutive registers. */
+		j = i;
+		while (j + 1 < n &&
+		       !camraw_cqgold_skip(mt6833_cam_a_golden[j + 1].off) &&
+		       mt6833_cam_a_golden[j + 1].off ==
+			       mt6833_cam_a_golden[j].off + 4 &&
+		       (j - i + 1) < MT6833_CQ_MAX_VALUES)
+			j++;
+		cnt = j - i + 1;
+
+		if ((u8 *)(d + 1) > base + CQ_SHADOW_OFF)
+			return -ENOSPC;
+		if (vals + nv + cnt >= vend)
+			return -ENOSPC;
+		for (k = 0; k < cnt; k++)
+			vals[nv + k] = mt6833_cam_a_golden[i + k].val;
+
+		d->ctrl = (u32)(mt6833_cam_a_golden[i].off & 0xffff) |
+			  ((cnt - 1) << 16) |
+			  (MT6833_CQ_ADDR_HI << 27);
+		d->iova = (u32)cr->phys + CQ_SHADOW_OFF + 4 * nv;
+		nv += cnt;
+		d++;
+		i = j + 1;
+	}
+
+	if (skipped)
+		dev_info(cr->dev, "cqgold: replayed %u golden entries, skipped %u "
+			 "(status, CQ and DMA-address registers)\n", n - skipped, skipped);
+
+	/* No end marker: the engine runs exactly DESC_SIZE/8 descriptors. */
+	return (int)((u8 *)d - base);
+}
+
+static ssize_t camraw_cqgold_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	struct camraw_dev *cr = m->private;
+	int ring;
+	char c;
+
+	if (count < 1)
+		return count;
+	if (get_user(c, ubuf))
+		return -EFAULT;
+	if (c != '1')
+		return -EINVAL;
+	if (!cr->buf)
+		return -ENOMEM;
+
+	ring = camraw_cqgold_build(cr);
+	if (ring < 0) {
+		dev_err(cr->dev, "cqgold: build failed %d\n", ring);
+		return ring;
+	}
+	if (ring > CAMRAW_SIZE) {
+		dev_err(cr->dev, "cqgold: ring overflows buffer\n");
+		return -ENOSPC;
+	}
+
+	/* SIZE and BASEADDR before CTL: CTL bit 5 makes the thread run. */
+	wmb();
+	writel(ring, cr->regs + 0x218);
+	writel((u32)cr->phys, cr->regs + 0x214);
+	wmb();
+	writel(0x21, cr->regs + 0x210);
+	wmb();
+
+	dev_info(cr->dev, "cqgold: ring %d bytes, base=%pad\n",
+		 ring, &cr->phys);
+	return count;
+}
+
+static int camraw_cqgold_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+
+	seq_printf(s, "THR0_CTL=%08x BASEADDR=%08x SIZE=%08x\n",
+		   readl(cr->regs + 0x210), readl(cr->regs + 0x214),
+		   readl(cr->regs + 0x218));
+	seq_printf(s, "CAMCQ_CQ_EN=%08x START_ST=%08x RAW_INT=%08x\n",
+		   readl(cr->regs + 0x200), readl(cr->regs + 0x78),
+		   readl(cr->regs + 0x104));
+	return 0;
+}
+
+static int camraw_cqgold_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_cqgold_show, inode->i_private);
+}
+
+static const struct file_operations camraw_cqgold_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_cqgold_open,
+	.read = seq_read,
+	.write = camraw_cqgold_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/*
+ * /sys/kernel/debug/camraw/cqmin
+ *
+ * Build a complete CQ ring of CQMIN_DESCS * 12 = 3240 bytes -- the smallest
+ * DESC_SIZE that makes the engine retire descriptors -- and arm thread 0 for
+ * immediate mode.  Trigger it afterwards with
+ *
+ *	echo "<subsys> 2" > gce
+ *
+ * Never trigger with a CPU write to CTL_START: that write blocks until the CQ
+ * retires, so a ring that cannot complete wedges the caller inside writel()
+ * and the register interface goes with it.  CMDQ runs the same write from the
+ * GCE thread instead.
+ *
+ * The trailing descriptors write a constant into CQ_THR1_BASEADDR, a thread
+ * that is never enabled, so the engine has real work to do without starting
+ * any data path.
+ *
+ *	echo 1 > cqmin	CTL_EN + TG_SEN_MODE + TG_VF_CON (starts the pipeline)
+ *	echo 2 > cqmin	TG_SEN_MODE + TG_VF_CON
+ *	echo 3 > cqmin	padding writes only (engine self-test)
+ */
+#define CQMIN_DESCS	270
+#define CQMIN_BYTES	(CQMIN_DESCS * 12)
+#define CQMIN_PAD_REG	0x220	/* CQ_THR1_BASEADDR: never enabled */
+
+static int camraw_cqmin_build(struct camraw_dev *cr, unsigned int sel)
+{
+	struct mt6833_cq_desc *d = cr->buf;
+	u32 *vals = (u32 *)((u8 *)cr->buf + CQMIN_BYTES);
+	u16 off[3];
+	u32 val[3];
+	unsigned int n = 0, i;
+
+	switch (sel) {
+	case 1:
+		off[n] = 0x0004; val[n++] = 0x0516ffef;	/* CTL_EN */
+		off[n] = 0x1f00; val[n++] = 0x00016001;	/* TG CMOS_EN */
+		off[n] = 0x1f04; val[n++] = 0x00000001;	/* TG VFDATA_EN */
+		break;
+	case 2:
+		off[n] = 0x1f00; val[n++] = 0x00016001;
+		off[n] = 0x1f04; val[n++] = 0x00000001;
+		break;
+	case 3:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Values live right after the descriptor block, so nothing has to be
+	 * packed down from the end of the buffer.
+	 */
+	vals[0] = 0x5a5a5a5a;
+	for (i = 0; i < n; i++)
+		vals[1 + i] = val[i];
+
+	for (i = 0; i < n; i++) {
+		d[i].ctrl = (u32)(off[i] & 0xffff) |
+			    (MT6833_CQ_ADDR_HI << 27);
+		d[i].iova = (u64)cr->phys + CQMIN_BYTES + 4 * (1 + i);
+	}
+	for (; i < CQMIN_DESCS - 1; i++) {
+		d[i].ctrl = (u32)(CQMIN_PAD_REG & 0xffff) |
+			    (MT6833_CQ_ADDR_HI << 27);
+		d[i].iova = (u64)cr->phys + CQMIN_BYTES;
+	}
+	d[CQMIN_DESCS - 1].ctrl = MT6833_CQ_TYPE_END;
+	d[CQMIN_DESCS - 1].iova = 0;
+
+	return 0;
+}
+
+static ssize_t camraw_cqmin_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	/* single_open() owns file->private_data; our dev is in seq_file.private */
+	struct seq_file *m = file->private_data;
+	struct camraw_dev *cr = m->private;
+	char buf[16];
+	unsigned int sel;
+	int ret;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	if (kstrtouint(buf, 0, &sel))
+		return -EINVAL;
+	if (!cr->buf)
+		return -ENOMEM;
+
+	ret = camraw_cqmin_build(cr, sel);
+	if (ret)
+		return ret;
+
+	/* SIZE and BASEADDR before CTL: CTL makes the thread run. */
+	wmb();
+	writel(CQMIN_BYTES, cr->regs + 0x218);
+	writel((u32)cr->phys, cr->regs + 0x214);
+	wmb();
+	writel(0x11, cr->regs + 0x210);	/* EN + MODE immediate */
+	wmb();
+
+	dev_info(cr->dev,
+		 "cqmin: sel=%u ring=%d base=%pad ctl=%08x, trigger: echo \"<subsys> 2\" > gce\n",
+		 sel, CQMIN_BYTES, &cr->phys, readl(cr->regs + 0x210));
+	return count;
+}
+
+static int camraw_cqmin_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+	struct iommu_domain *dom = iommu_get_domain_for_dev(cr->dev);
+	phys_addr_t pa = 0;
+
+	if (dom)
+		pa = iommu_iova_to_phys(dom, (dma_addr_t)cr->phys);
+
+	seq_printf(s, "iova=%pad dom=%px pa=%pa\n", &cr->phys, dom, &pa);
+	seq_printf(s, "THR0_CTL=%08x BASEADDR=%08x SIZE=%08x\n",
+		   readl(cr->regs + 0x210), readl(cr->regs + 0x214),
+		   readl(cr->regs + 0x218));
+	seq_printf(s, "CTL_EN=%08x CQ_EN=%08x START_ST=%08x INT6_ST=%08x T_INT6=%08x\n",
+		   readl(cr->regs + 0x04), readl(cr->regs + 0x200),
+		   readl(cr->regs + 0x78), readl(cr->regs + 0x154),
+		   readl(cr->regs + 0x150));
+	return 0;
+}
+
+static int camraw_cqmin_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_cqmin_show, inode->i_private);
+}
+
+static const struct file_operations camraw_cqmin_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_cqmin_open,
+	.read = seq_read,
+	.write = camraw_cqmin_write,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -664,11 +1265,18 @@ static int camraw_gce_run(struct camraw_dev *cr, u8 subsys, int cq_mode)
 	if (ret)
 		return ret;
 
-	if (cq_mode) {
+	if (cq_mode == 1) {
 		cmdq_pkt_write(&pkt, subsys, 0x200, 0x112);
-		cmdq_pkt_write(&pkt, subsys, 0x210, 0x21);
-		cmdq_pkt_write(&pkt, subsys, 0x218, 0xDB8);
+		cmdq_pkt_write(&pkt, subsys, 0x218, CQMIN_BYTES);
 		cmdq_pkt_write(&pkt, subsys, 0x214, (u32)cr->phys);
+		/* MODE immediate: continuous (0x21) never retires without a
+		 * sync event and the vendor's Set_CQ_immediate() uses mode 1.
+		 */
+		cmdq_pkt_write(&pkt, subsys, 0x210, 0x11);
+		cmdq_pkt_write(&pkt, subsys, 0x74, 0);
+		cmdq_pkt_write(&pkt, subsys, 0x74, 1);
+	} else if (cq_mode == 2) {
+		/* trigger only: the ring is already armed by cqmin */
 		cmdq_pkt_write(&pkt, subsys, 0x74, 0);
 		cmdq_pkt_write(&pkt, subsys, 0x74, 1);
 	} else {
@@ -731,6 +1339,112 @@ static const struct file_operations camraw_gce_fops = {
 	.llseek = default_llseek,
 };
 
+/*
+ * swp1 -- probe CTL_SW_PASS1_DONE (0x0080) / CTL_SW_SUB_CTL (0x0084).
+ *
+ * Neither PASS1_DONE has ever been observed on this SoC.  INT1 bit14
+ * (HW_PASS1_DON_ST) and bit16 (SW_PASS1_DON_ST) have never appeared in any
+ * captured STATUSX, and CAMSV's INT_STATUS never shows bit11/bit12 either.
+ * Without a frame-end signal the continuous CQ thread never runs and IMGO
+ * never flushes its FIFO -- which is the exact state both engines are in.
+ *
+ * ISP7.1 documents the mechanism for its own variant (mtk_cam-raw.c):
+ *
+ *   REG_CTL_SW_PASS1_DONE (0x0c8 there, 0x0080 here) is written by the
+ *   per-frame SUB table.  CAMSYS_IRQ_FRAME_DONE is raised ONLY from
+ *   SW_PASS1_DON_ST, so this register must keep SW_DONE_SAMPLE_EN (BIT(8))
+ *   set.  The vendor programs SW_DONE_SAMPLE_EN | subsample_ratio, which is
+ *   0x100 when nothing is subsampled.  Writing 0 clears the enable and
+ *   FRAME_DONE is never emitted.
+ *
+ * But MT6833 also has an independent hardware path (bit14) that ISP7.1 does
+ * not, so "bit8 must be set" cannot simply be assumed -- it has to be
+ * measured.  Writing 0x100 here and watching whether p1_sw_cnt starts moving
+ * is that measurement.  The vendor kernel never writes 0x0080 itself (zero
+ * hits for CAM_REG_CTL_SW_PASS1_DONE in camera_isp.c), which means on the
+ * stock stack this register is armed per frame by the Android HAL through CQ.
+ *
+ *   echo 100     > swp1	# 0x0080 <- 0x100, outer (staging) page only
+ *   echo "100 i" > swp1	# both outer and inner page
+ *   echo 0       > swp1	# clear again
+ *   cat swp1		# state + frame-end counters
+ */
+static ssize_t camraw_swp1_write(struct file *file, const char __user *ubuf,
+				 size_t count, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	struct camraw_dev *cr = m->private;
+	char buf[32], flag = 0;
+	unsigned int val, out, in = 0;
+	int n, both;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	n = sscanf(buf, "%x %c", &val, &flag);
+	if (n < 1)
+		return -EINVAL;
+	both = (n == 2 && (flag == 'i' || flag == 'I') && cr->inner);
+
+	writel(val, cr->regs + CAM_REG_CTL_SW_PASS1_DONE);
+	if (both)
+		writel(val, cr->inner + CAM_REG_CTL_SW_PASS1_DONE);
+	wmb();
+
+	out = readl(cr->regs + CAM_REG_CTL_SW_PASS1_DONE);
+	if (cr->inner)
+		in = readl(cr->inner + CAM_REG_CTL_SW_PASS1_DONE);
+	cr->swp1_last = val;
+	dev_info(cr->dev,
+		 "swp1: 0x0080 <- %08x%s  out=%08x in=%08x  int_en=%08x\n",
+		 val, both ? " (outer+inner)" : " (outer only)", out, in,
+		 readl(cr->regs + CAM_REG_RAW_INT_EN));
+	return count;
+}
+
+static int camraw_swp1_show(struct seq_file *s, void *unused)
+{
+	struct camraw_dev *cr = s->private;
+	unsigned int en = readl(cr->regs + CAM_REG_RAW_INT_EN);
+
+	seq_printf(s, "0x0080 out=%08x in=%08x  (swp1_last=%08x)\n",
+		   readl(cr->regs + CAM_REG_CTL_SW_PASS1_DONE),
+		   cr->inner ? readl(cr->inner + CAM_REG_CTL_SW_PASS1_DONE) : 0,
+		   cr->swp1_last);
+	seq_printf(s, "0x0084 out=%08x in=%08x\n",
+		   readl(cr->regs + CAM_REG_CTL_SW_SUB_CTL),
+		   cr->inner ? readl(cr->inner + CAM_REG_CTL_SW_SUB_CTL) : 0);
+	seq_printf(s, "int_en=%08x  vs=%u sof=%u hw_p1=%u sw_p1=%u\n", en,
+		   !!(en & CAMRAW_INT1_VS), !!(en & CAMRAW_INT1_SOF),
+		   !!(en & CAMRAW_INT1_HW_P1_DONE),
+		   !!(en & CAMRAW_INT1_SW_P1_DONE));
+	seq_printf(s, "counters irq=%u vs=%u sof=%u hw_p1_done=%u sw_p1_done=%u\n",
+		   cr->irq_count, cr->p1_vs_cnt, cr->p1_sof_cnt,
+		   cr->p1_hw_cnt, cr->p1_sw_cnt);
+	seq_printf(s, "tg=%08x frm=%08x imgo_err=%08x cqcnt=%08x\n",
+		   readl(cr->regs + CAM_REG_TG_INTER_ST),
+		   readl(cr->regs + CAM_REG_TG_FRMSIZE_ST),
+		   readl(cr->regs + CAM_REG_IMGO_ERR),
+		   readl(cr->regs + CAM_REG_DMA_CQ_CNT));
+	return 0;
+}
+
+static int camraw_swp1_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, camraw_swp1_show, inode->i_private);
+}
+
+static const struct file_operations camraw_swp1_fops = {
+	.owner = THIS_MODULE,
+	.open = camraw_swp1_open,
+	.read = seq_read,
+	.write = camraw_swp1_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static int camraw_irqstats_show(struct seq_file *s, void *unused)
 {
 	struct camraw_dev *cr = s->private;
@@ -741,9 +1455,13 @@ static int camraw_irqstats_show(struct seq_file *s, void *unused)
 		   cr->status_cnt);
 	for (i = 0; i < 8; i++)
 		seq_printf(s, "seen[%d]=%08x\n", i, cr->status_seen[i]);
-	seq_printf(s, "raw_int=%08x int6x=%08x int2=%08x int5=%08x\n",
-		   readl(cr->regs + CAM_REG_RAW_INT_STATUS),
-		   readl(cr->regs + CAM_REG_INT6_STATUSX),
+	seq_printf(s, "frame_end: vs=%u sof=%u hw_p1_done=%u sw_p1_done=%u\n",
+		   cr->p1_vs_cnt, cr->p1_sof_cnt, cr->p1_hw_cnt, cr->p1_sw_cnt);
+	/* 0x0104/0x0108 are deliberately NOT re-read here.  Both are
+	 * destructive, so eating the status would silently corrupt the
+	 * counters above on every cat.
+	 */
+	seq_printf(s, "int2=%08x int5=%08x\n",
 		   readl(cr->regs + CAM_REG_INT2_STATUS),
 		   readl(cr->regs + CAM_REG_INT5_STATUS));
 	seq_printf(s, "tg=%08x imgo_err=%08x cqcnt=%08x\n",
@@ -1082,6 +1800,21 @@ static int mtk_camraw_probe(struct platform_device *pdev)
 	if (!cr->larb16)
 		dev_warn(&pdev->dev, "larb16 ioremap failed\n");
 
+	/* CAM_A has a second (inner) register page at +0x8000.  The TG enable
+	 * bits have to be written there too: MT6895's apply_cq() does exactly
+	 * this for CMOS_EN / TG_VFDATA_EN and notes that without it the sensor
+	 * streams and seninf forwards vsync while the TG never starts a frame.
+	 */
+	/* 0x8000, not CAMRAW_CAMSYS_SIZE (0x1000): the TG block sits at
+	 * 0x1f00, well past a 4 KiB window.
+	 */
+	cr->inner = devm_ioremap(&pdev->dev, 0x1a038000, 0x8000);
+	if (cr->inner)
+		dev_info(&pdev->dev, "inner mapped, TG_SEN_MODE=%08x VF_CON=%08x\n",
+			 readl(cr->inner + 0x1f00), readl(cr->inner + 0x1f04));
+	else
+		dev_warn(&pdev->dev, "inner ioremap failed\n");
+
 	cr->camsys_rawa = devm_ioremap(&pdev->dev, CAMRAW_CAMSYS_RAWA_BASE,
 				       CAMRAW_CAMSYS_SIZE);
 	if (cr->camsys_rawa)
@@ -1108,6 +1841,8 @@ static int mtk_camraw_probe(struct platform_device *pdev)
 	cr->dir = debugfs_create_dir("camraw", NULL);
 	debugfs_create_file("size", 0444, cr->dir, cr,
 					 &camraw_size_fops);
+	debugfs_create_file("swp1", 0644, cr->dir, cr,
+				 &camraw_swp1_fops);
 	debugfs_create_file("irqstats", 0444, cr->dir, cr,
 					 &camraw_irqstats_fops);
 	debugfs_create_file("physbuf", 0644, cr->dir, cr,
@@ -1132,6 +1867,12 @@ static int mtk_camraw_probe(struct platform_device *pdev)
 					 &camraw_rawadump_fops);
 	debugfs_create_file("rawa", 0644, cr->dir, cr,
 					 &camraw_rawa_fops);
+	debugfs_create_file("replay", 0644, cr->dir, cr,
+					 &camraw_replay_fops);
+	debugfs_create_file("cqgold", 0644, cr->dir, cr,
+					 &camraw_cqgold_fops);
+	debugfs_create_file("cqmin", 0644, cr->dir, cr,
+					 &camraw_cqmin_fops);
 	debugfs_create_file("cqsched", 0200, cr->dir, cr,
 					 &camraw_cqsched_fops);
 	debugfs_create_file("regdump", 0644, cr->dir, cr,
