@@ -146,13 +146,35 @@ static bool mtk_cam_dev_find_fmt(const struct mtk_cam_vdev_desc *desc,
 	return false;
 }
 
+/*
+ * MT6833's CAMSV emits one byte per pixel regardless of how the format is
+ * described.  Measured with 4080-wide RAW10 and IMGO_STRIDE = 8160: the
+ * engine wrote exactly 4080 bytes into each 8160-byte block and left the
+ * other 4080 untouched, so only 12.5 MB of the 25 MB buffer was ever used
+ * and IMGO raised an error on every frame.
+ *
+ * Describing that as "16 bits per pixel" makes bpl 8160, which is what the
+ * stride register then says, and the mismatch shows up as a hole after
+ * every line.  Using one byte per pixel instead makes bpl = width, the
+ * image size = width*height, and the data contiguous.
+ *
+ * The capture really is 8-bit -- the low two bits of RAW10 are gone -- so
+ * this only fixes the stride bookkeeping, it does not recover precision.
+ */
 static void calc_bpl_size_pix_mp(const struct mtk_cam_format_info *fmtinfo,
-				 struct v4l2_pix_format_mplane *pix_mp)
+				 struct v4l2_pix_format_mplane *pix_mp,
+				 bool packed8)
 {
+	unsigned int bpp = fmtinfo->bpp;
 	unsigned int bpl;
 	unsigned int i;
 
-	bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * fmtinfo->bpp, 8), 2);
+	if (packed8 && bpp == 16 &&
+	    fmtinfo->code >= MEDIA_BUS_FMT_SBGGR10_1X10 &&
+	    fmtinfo->code <= MEDIA_BUS_FMT_SRGGB12_1X12)
+		bpp = 8;
+
+	bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 2);
 
 	for (i = 0; i < pix_mp->num_planes; ++i) {
 		pix_mp->plane_fmt[i].bytesperline = bpl;
@@ -191,7 +213,7 @@ static void mtk_cam_dev_load_default_fmt(struct mtk_cam_dev *cam)
 
 	vdev->fmtinfo = mtk_cam_format_info_by_fourcc(fmt->pixelformat);
 
-	calc_bpl_size_pix_mp(vdev->fmtinfo, fmt);
+	calc_bpl_size_pix_mp(vdev->fmtinfo, fmt, cam->mt6833);
 }
 
 /* -----------------------------------------------------------------------------
@@ -596,7 +618,7 @@ static int mtk_cam_vidioc_try_fmt(struct file *file, void *fh,
 	pix_mp->num_planes = cam->conf->enableFH ? 2 : 1;
 
 	fmtinfo = mtk_cam_format_info_by_fourcc(pix_mp->pixelformat);
-	calc_bpl_size_pix_mp(fmtinfo, pix_mp);
+	calc_bpl_size_pix_mp(fmtinfo, pix_mp, cam->mt6833);
 
 	/* Constant format fields */
 	pix_mp->colorspace = V4L2_COLORSPACE_SRGB;
