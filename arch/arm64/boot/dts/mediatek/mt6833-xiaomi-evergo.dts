@@ -1975,6 +1975,13 @@
 		compatible = "samsung,s5kjn1";
 		/* vendor imgsensor tables store the 8-bit address (0x20 >> 1) */
 		reg = <0x10>;
+		/*
+		 * Rear-facing module.  Without this the V4L2 camera orientation
+		 * control is not created, libcamera reports no location, and
+		 * GNOME Snapshot mirrors the preview of every camera that is not
+		 * known to be back-facing (aperture's Viewfinder snapshot()).
+		 */
+		orientation = <1>;
 		reset-gpios = <&pio 54 GPIO_ACTIVE_LOW>;
 
 		/*
