@@ -2044,9 +2044,12 @@
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
 		assigned-clock-rates = <24000000>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
-		/* Off for the ultra wide angle test build. */
-		status = "disabled";
-
+		/*
+		 * Enabled for the analog slice sweep: ana_sweep reads ANA00 of every
+		 * 0x2000 slice in the CSI PHY window and names the address first, so
+		 * a stall points at the culprit.  See CAMERA-ULTRAWIDE.md.
+		 */
+		status = "okay";
 		port {
 			s5kjn1_out: endpoint {
 				data-lanes = <1 2 3 4>;
@@ -2078,27 +2081,38 @@
 		dvdd-supply = <&wl2866d_dvdd2>;
 		dovdd-supply = <&mt6359_vcamio_ldo_reg>;
 
-		pinctrl-names = "default";
-		pinctrl-0 = <&camera_pins_cam2_mclk_2ma &camera_pins_cam2_rst_1>;
+		pinctrl-names = "default", "mipi-sel-0", "mipi-sel-1";
+		pinctrl-0 = <&camera_pins_cam2_mclk_2ma &camera_pins_cam2_rst_1
+			     &camera_pins_mipi_sel_0>;
+		pinctrl-1 = <&camera_pins_mipi_sel_0>;
+		pinctrl-2 = <&camera_pins_mipi_sel_1>;
 
 		/*
 		 * A second camera has its own MCLK pad (CMMCLK2) and therefore its
 		 * own top level mux; the CAMSYS gates behind it are shared.
 		 */
-		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>,
+		/*
+		 * CMMCLK2's clock source is camtg3, not camtg2: the numbering is
+		 * offset (camtg drives CMMCLK0, camtg2 drives CMMCLK1, camtg3 drives
+		 * CMMCLK2).  A clock tree dump with this camera previewing on stock
+		 * shows camtg3_sel with a user, which is why the sensor answered on
+		 * I2C but never produced a MIPI packet before.
+		 */
+		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>,
 			 <&camsys_main CLK_CAM_M_CAMTG>,
 			 <&camsys_main CLK_CAM_M_SENINF>;
 		clock-names = "xvclk", "camsys_camtg", "camsys_seninf";
-		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
 		assigned-clock-rates = <24000000>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 		/*
-		 * Running through SENINF port 1, whose CSI2 instance and PHY values
-		 * were taken from a stock MIUI dump with this camera previewing.
+		 * Off until the CSI PHY analog side of this port can be powered: see
+		 * CAMERA-ULTRAWIDE.md.  Every register in the SENINF window already
+		 * matches a stock streaming snapshot, so the remaining difference is
+		 * the analog front end, whose slice cannot be reached from Linux.
 		 */
-		status = "okay";
-
+		status = "disabled";
 		port {
 			imx355_out: endpoint {
 				data-lanes = <1 2 3 4>;

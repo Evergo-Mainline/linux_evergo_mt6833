@@ -1564,13 +1564,33 @@
 			status = "disabled";
 		};
 
-		mipi_csi_rx2: phy@11c90000 {
+		mipi_csi_rx2: phy@11c82000 {
 			compatible = "mediatek,mt6833-csi-rx";
-			reg = <0 0x11c90000 0 0x10000>;
+			/*
+			 * This port's own 0x2000 slice of the 64 KiB analog window at
+			 * 0x11c80000 (CSIXA at +0x0000, CSIXB at +0x1000).
+			 *
+			 * Mapping the window base instead was tried: even with the
+			 * read-modify-write power up sequence skipped and only the 282
+			 * golden table writes left in, it stalls the whole SoC, because
+			 * the main sensor's PHY is powered down whenever only the ultra
+			 * wide angle streams.  Accessing a powered down slice of this
+			 * window hangs on writes as well as reads.
+			 */
+			reg = <0 0x11c82000 0 0x2000>;
 			#phy-cells = <0>;
 			num-lanes = <4>;
 			phy-type = <PHY_TYPE_DPHY>;
 			power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
+			/*
+			 * Nothing in this tree has ever observed the MT6833 CSI PHY
+			 * analog window on a working stock Android: the vendor's
+			 * imgsensor driver maps 0x11c80000 and then never writes it,
+			 * so the bootloader is the only thing that programs it.  Leave
+			 * that state alone for this port instead of stamping the main
+			 * sensor's captured values over it.
+			 */
+			mediatek,no-ana-init;
 			status = "disabled";
 		};
 

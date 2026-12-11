@@ -108,6 +108,35 @@
 			drive-strength = <0>;
 		};
 	};
+
+	/*
+	 * Board level MIPI lane switch.  The vendor camera stack drives one GPIO
+	 * through pinctrl states and the platform power sequence
+	 * (imgsensor_pwr_seq.c) gives, for MT6833 with MIPI_SWITCH defined:
+	 *
+	 *     IMGSENSOR_SENSOR_IDX_MAIN2 (the ultra wide module) -> SEL level 0
+	 *     IMGSENSOR_SENSOR_IDX_SUB   (the front camera)      -> SEL level 1
+	 *
+	 * GPIO43 is the SEL line on evergo (cust_evergo_camera.dtsi).  Nothing in
+	 * the mainline tree claimed it, so it sat at its reset default and the
+	 * switch was in an undefined position -- which would explain why the ultra
+	 * wide sensor streams happily on I2C yet not a single MIPI packet arrives.
+	 */
+	camera_pins_mipi_sel_0: cam-mipi-sel-0 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO43__FUNC_GPIO43>;
+			slew-rate = <1>;
+			output-low;
+		};
+	};
+
+	camera_pins_mipi_sel_1: cam-mipi-sel-1 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO43__FUNC_GPIO43>;
+			slew-rate = <1>;
+			output-high;
+		};
+	};
 };
 
 /* Camera power IC.  Everything below runs off these four rails. */
