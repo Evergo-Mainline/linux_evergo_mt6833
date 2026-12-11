@@ -1971,6 +1971,25 @@
  */
 &i2c2 {
 	status = "okay";
+
+	/*
+	 * Focus voice coil, on the same bus as the sensor inside the module.
+	 * A register dump of the fitted part matches the DW9768 layout
+	 * exactly: 0x02 RING/PD control, 0x03/0x04 focus DAC MSB/LSB (10 bit),
+	 * 0x05 status, 0x07 AAC timing (reads 0x60).
+	 *
+	 * Both rails are already powered: the WL2866D vendor probe leaves all
+	 * four LDOs enabled (0x0e reads 0x0f), so avdd2 only needs to be named
+	 * here for the driver's regulator bookkeeping.  VIN is the module's
+	 * 1.8 V I/O rail, shared with the sensor's vddio.
+	 */
+	vcm: camera-lens@c {
+		compatible = "dongwoon,dw9768";
+		reg = <0x0c>;
+		vdd-supply = <&wl2866d_avdd2>;
+		vin-supply = <&mt6359_vcamio_ldo_reg>;
+	};
+
 	s5kjn1: camera@10 {
 		compatible = "samsung,s5kjn1";
 		/* vendor imgsensor tables store the 8-bit address (0x20 >> 1) */
@@ -1993,6 +2012,16 @@
 		vdda-supply = <&wl2866d_avdd1>;
 		vddd-supply = <&wl2866d_dvdd1>;
 		vddio-supply = <&mt6359_vcamio_ldo_reg>;
+
+		/*
+		 * v4l2_async_nf_parse_fwnode_sensor() walks this reference and
+		 * adds the VCM to our async notifier, so binding it produces a
+		 * MEDIA_LNK_FL_ANCILLARY_LINK between the two entities.  That
+		 * link is what lets libcamera's CameraSensorRaw find the lens
+		 * (MediaEntity::ancillaryEntities()) and wrap it in a
+		 * CameraLens.
+		 */
+		lens-focus = <&vcm>;
 
 		/*
 		 * Use the vendor's proven pinctrl states (they are the ones the
