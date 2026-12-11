@@ -2044,7 +2044,8 @@
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
 		assigned-clock-rates = <24000000>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
-		status = "okay";
+		/* Off for the ultra wide angle test build. */
+		status = "disabled";
 
 		port {
 			s5kjn1_out: endpoint {
@@ -2093,11 +2094,10 @@
 		assigned-clock-rates = <24000000>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 		/*
-		 * Parked: it probes and answers on I2C, but no CSI port delivers
-		 * data for it yet.  Enable together with the SENINF route once the
-		 * port is known.
+		 * Running through SENINF port 1, whose CSI2 instance and PHY values
+		 * were taken from a stock MIUI dump with this camera previewing.
 		 */
-		status = "disabled";
+		status = "okay";
 
 		port {
 			imx355_out: endpoint {

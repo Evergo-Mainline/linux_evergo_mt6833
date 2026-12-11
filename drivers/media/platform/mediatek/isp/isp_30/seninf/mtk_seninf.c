@@ -961,6 +961,60 @@ MODULE_PARM_DESC(mt6833_pdaf_mux,
 #define MT6833_MUX_CTRL_1	0x0d04
 #define MT6833_CAMSV_CAMMUX	5
 
+/*
+ * Per input description of the two cameras this board carries, taken from a
+ * live dump of the SENINF window on stock MIUI with each camera previewing.
+ * The vendor crossbar gives every camera its own CSI2 receiver instance, its
+ * own PHY port and its own D-PHY digital values; feeding CAMSV from the
+ * second camera needs all three, which is why replaying the main sensor's
+ * snapshot for it produced no data at all.
+ *
+ * cammux_chk is the CAMMUX check window, packed height << 16 | width.
+ */
+struct mt6833_cam_cfg {
+	unsigned int seninf_id;
+	unsigned int phy_port;
+	u32 phy_dig;		/* 0x9400 */
+	u32 phy_dig2;		/* 0x9c00 */
+	u32 phy_8430;
+	u32 phy_8c40;
+	u32 top_mux;		/* 0x0010 */
+	u32 csi2_opt0;
+	u32 csi2_opt0_off;
+	u32 csi2_opt1;
+	u32 csi2_opt1_off;
+	u32 cammux_chk;
+};
+
+static const struct mt6833_cam_cfg mt6833_cams[] = {
+	{
+		/* S5KJN1, main: 4080x3072 RAW10 on VC0 plus a VC1 stream */
+		.seninf_id = 2, .phy_port = 1,
+		.phy_dig = 0x00080280, .phy_dig2 = 0x00080280,
+		.phy_8430 = 0x00000315, .phy_8c40 = 1,
+		.top_mux = 0x03020202,
+		.csi2_opt0 = 0x002b0011, .csi2_opt0_off = 0x20,
+		.csi2_opt1 = 0x00300111, .csi2_opt1_off = 0x24,
+		.cammux_chk = 0x0c000ff0,
+	}, {
+		/* IMX355, ultra wide angle: 3280x2464 RAW10 on VC0 */
+		.seninf_id = 4, .phy_port = 2,
+		.phy_dig = 0x00002280, .phy_dig2 = 0x00000280,
+		.phy_8430 = 0x00020315, .phy_8c40 = 0,
+		.top_mux = 0x03020104,
+		.csi2_opt0 = 0x00d40000, .csi2_opt0_off = 0xd0,
+		.csi2_opt1 = 0x1004002b, .csi2_opt1_off = 0xd4,
+		.cammux_chk = 0x09a00cd0,
+	},
+};
+
+static inline const struct mt6833_cam_cfg *mt6833_cam(unsigned int port)
+{
+	if (port >= ARRAY_SIZE(mt6833_cams))
+		return &mt6833_cams[0];
+	return &mt6833_cams[port];
+}
+
 static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 				    struct mtk_seninf_input *input,
 				    struct mtk_seninf_mux *mux)
@@ -970,9 +1024,10 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	unsigned int mux_id = mux->mux_id;
 	unsigned int k = MT6833_CAMSV_CAMMUX;
 	unsigned int off, val;
+	const struct mt6833_cam_cfg *cam = mt6833_cam(port);
 
 	/* TOP PHY control for this CSI port: D-PHY mode. */
-	off = 0x60 + 4 * port;
+	off = 0x60 + 4 * cam->phy_port;
 	val = readl(priv->base + off);
 	val = (val & ~0x300) | 0x200;
 	val = (val & ~0x1) | 0x2;
@@ -1003,8 +1058,8 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	writel(0x001f0036, ifb + MT6833_CSI2_OFF + 0x04);
 	writel(0, ifb + MT6833_CSI2_OFF + 0x08);
 	writel(0x00000106, ifb + MT6833_CSI2_OFF + 0x10);
-	writel(0x002b0011, ifb + MT6833_CSI2_OFF + 0x20);
-	writel(0x00300111, ifb + MT6833_CSI2_OFF + 0x24);
+	writel(cam->csi2_opt0, ifb + MT6833_CSI2_OFF + cam->csi2_opt0_off);
+	writel(cam->csi2_opt1, ifb + MT6833_CSI2_OFF + cam->csi2_opt1_off);
 	writel(0x00000100, ifb + MT6833_CSI2_OFF + 0x60);
 	writel(0x00000200, ifb + MT6833_CSI2_OFF + 0x64);
 	writel(0x00000400, ifb + MT6833_CSI2_OFF + 0x68);
@@ -1012,6 +1067,16 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	writel(readl(ifb + MT6833_CSI2_OFF + 0xe0) | (1 << 17),
 	       ifb + MT6833_CSI2_OFF + 0xe0);
 	writel(readl(ifb + 0x0200) | 0x1, ifb + 0x0200);
+
+	/*
+	 * The D-PHY digital values belong to the port, not to the SoC: the
+	 * vendor dump shows 0x9400 carrying 0x08 for the main sensor and
+	 * 0x22 for the ultra wide module.
+	 */
+	writel(cam->phy_dig, priv->base + 0x9400);
+	writel(cam->phy_dig2, priv->base + 0x9c00);
+	writel(cam->phy_8430, priv->base + 0x8430);
+	writel(cam->phy_8c40, priv->base + 0x8c40);
 
 	/*
 	 * SENINF MUX: enable, source = MIPI sensor group 0, pix mode 2.
@@ -1088,6 +1153,9 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	 * windows, destroying the rest of the snapshot; keep the snapshot
 	 * intact and change one thing at a time.
 	 */
+	/* The TOP mux word differs per camera: mux0 follows the CSI2 instance. */
+	writel(cam->top_mux, priv->base + MT6833_TOP_MUX_CTRL);
+
 	writel(0x03020100, priv->base + MT6833_CAM_MUX_CTRL);
 	if (mt6833_pdaf_mux) {
 		/* Vendor crossbar: cammux5 <- 1, everyone else keeps its source. */
@@ -1110,13 +1178,13 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	writel(mt6833_pdaf_mux ? 0x00300103 : 0x002b0003,
 	       priv->base + MT6833_CAM_MUX_OPT + 4 * k);
 	writel(0x00000002, priv->base + MT6833_CAM_MUX_CHK0);
-	writel(0x0c000ff0, priv->base + MT6833_CAM_MUX_CHK1);
-	writel(mt6833_pdaf_mux ? 0x0bf0027c : 0x0c000ff0,
+	writel(cam->cammux_chk, priv->base + MT6833_CAM_MUX_CHK1);
+	writel(mt6833_pdaf_mux ? 0x0bf0027c : cam->cammux_chk,
 	       priv->base + MT6833_CAM_MUX_CHK1 + 4);
 	writel(0x00000002, priv->base + MT6833_CAM_MUX_CHK0 + 0x10 * k);
-	writel(mt6833_pdaf_mux ? 0x0bf0027c : 0x0c000ff0,
+	writel(mt6833_pdaf_mux ? 0x0bf0027c : cam->cammux_chk,
 	       priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k);
-	writel(mt6833_pdaf_mux ? 0x0bf0027c : 0x0c000ff0,
+	writel(mt6833_pdaf_mux ? 0x0bf0027c : cam->cammux_chk,
 	       priv->base + MT6833_CAM_MUX_CHK1 + 0x10 * k + 4);
 
 	/*
@@ -1597,8 +1665,8 @@ static int mtk_seninf_fwnode_parse(struct device *dev,
 	input = &priv->inputs[port];
 
 	input->pad = port;
-	if (priv->mt6833 && port == 0)
-		input->seninf_id = 2;
+	if (priv->mt6833 && port < ARRAY_SIZE(mt6833_cams))
+		input->seninf_id = mt6833_cam(port)->seninf_id;
 	else
 		input->seninf_id = port_to_seninf_id[port];
 	input->base = priv->base + 0x1000 * input->seninf_id;
