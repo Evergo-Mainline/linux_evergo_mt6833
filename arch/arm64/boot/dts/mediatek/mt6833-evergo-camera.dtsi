@@ -46,7 +46,6 @@
 			drive-strength = <1>;
 		};
 	};
-
 	camera_pins_cam0_mclk_2ma: cam0-mclk-2ma {
 		pins_cmd_dat {
 			pinmux = <PINMUX_GPIO49__FUNC_CMMCLK0>;
@@ -72,6 +71,41 @@
 		pins_cmd_dat {
 			pinmux = <PINMUX_GPIO49__FUNC_CMMCLK0>;
 			drive-strength = <3>;
+		};
+	};
+
+	/*
+	 * Ultra wide angle module: reset on GPIO58, MCLK is CMMCLK2 on GPIO51.
+	 * Values copied from the vendor imgsensor pinctrl, which is what the
+	 * stock stack used to bring this sensor up.
+	 */
+	camera_pins_cam2_rst_0: cam2-rst0 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO58__FUNC_GPIO58>;
+			slew-rate = <1>;
+			output-low;
+		};
+	};
+
+	camera_pins_cam2_rst_1: cam2-rst1 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO58__FUNC_GPIO58>;
+			slew-rate = <1>;
+			output-high;
+		};
+	};
+
+	camera_pins_cam2_mclk_off: cam2-mclk-off {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO51__FUNC_GPIO51>;
+			drive-strength = <1>;
+		};
+	};
+
+	camera_pins_cam2_mclk_2ma: cam2-mclk-2ma {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO51__FUNC_CMMCLK2>;
+			drive-strength = <0>;
 		};
 	};
 };

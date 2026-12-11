@@ -2056,6 +2056,59 @@
 };
 
 /*
+ * Rear ultra wide angle module.  The vendor stack drives it as cam2 through
+ * the imgsensor framework; here the mainline IMX355 driver takes it.  It
+ * shares the WL2866D LDO2 rails with the front camera and has no voice coil.
+ *
+ * The endpoint is deliberately left unconnected for now: there is no SENINF
+ * route for a second camera yet, and without a remote-endpoint no media link
+ * is created, so the sensor can be probed without touching the main camera's
+ * pipeline.
+ */
+&i2c4 {
+	imx355: camera@1a {
+		compatible = "sony,imx355";
+		/* vendor imgsensor tables store the 8-bit address (0x34 >> 1) */
+		reg = <0x1a>;
+		orientation = <1>;
+		reset-gpios = <&pio 58 GPIO_ACTIVE_LOW>;
+
+		avdd-supply = <&wl2866d_avdd2>;
+		dvdd-supply = <&wl2866d_dvdd2>;
+		dovdd-supply = <&mt6359_vcamio_ldo_reg>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&camera_pins_cam2_mclk_2ma &camera_pins_cam2_rst_1>;
+
+		/*
+		 * A second camera has its own MCLK pad (CMMCLK2) and therefore its
+		 * own top level mux; the CAMSYS gates behind it are shared.
+		 */
+		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>,
+			 <&camsys_main CLK_CAM_M_CAMTG>,
+			 <&camsys_main CLK_CAM_M_SENINF>;
+		clock-names = "xvclk", "camsys_camtg", "camsys_seninf";
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
+		assigned-clock-rates = <24000000>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
+		/*
+		 * Parked: it probes and answers on I2C, but no CSI port delivers
+		 * data for it yet.  Enable together with the SENINF route once the
+		 * port is known.
+		 */
+		status = "disabled";
+
+		port {
+			imx355_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <360000000>;
+			};
+		};
+	};
+};
+
+/*
  * Mainline V4L2 capture path:  sensor -> seninf -> camsv3 -> /dev/video.
  *
  * These three have to be on together with the s5kjn1 node above; mt6833.dtsi
@@ -2066,6 +2119,11 @@
  * camraw (CAM_A) stays off: the vendor ISP6S driver owns that block.
  */
 &mipi_csi_rx {
+	status = "okay";
+};
+
+/* Second receiver, for the ultra wide angle module. */
+&mipi_csi_rx2 {
 	status = "okay";
 };
 
