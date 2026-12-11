@@ -15,6 +15,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 #include "phy-mtk-io.h"
 #include "phy-mtk-mipi-csi-0-5-rx-reg.h"
@@ -29,6 +30,15 @@ struct mtk_mipi_cdphy_port {
 	u32 mode;
 	u32 num_lanes;
 	bool mt6833;
+	/*
+	 * The vendor kernel never programs the MT6833 CSI PHY analog window from
+	 * Linux at all -- its imgsensor driver only maps SENINF_MAP_BASE_ANA and
+	 * then never touches it -- so whatever the bootloader left there is what
+	 * stock Android runs on.  For a port that the bootloader may already have
+	 * set up correctly, writing our captured main-sensor values on top can do
+	 * more harm than good.
+	 */
+	bool skip_ana;
 };
 
 enum PHY_TYPE {
@@ -69,6 +79,279 @@ static void mtk_phy_csi_dphy_ana_eq_tune(void __iomem *base)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA18_CSIXA, RG_CSI1A_L1_EQ_BW, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_IS, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_BW, 1);
+}
+
+/*
+ * Physical lane mode override.
+ *
+ * All six D-PHY lanes of a port live in one register, MIPI_RX_ANA00_CSIXA:
+ * three in the A half (CSIXA_L0/L1/L2) and three in the B half at +0x1000
+ * (CSIXB_L0/L1/L2).  Each lane owns a *_CKMODE_EN bit that turns it into the
+ * clock lane instead of a data lane, and a *_CKSEL bit that selects which edge
+ * of the recovered clock is sampled.
+ *
+ * Upstream hardcodes 4D1C with CSIXA_L2 as the clock.  phy_lanes makes that
+ * arrangement runtime tunable, because a camera module whose flex lands the
+ * clock on a different pin produces exactly the symptom we have on the ultra
+ * wide angle port: the sensor streams, CMMCLK runs, and the CSI2 receiver
+ * never sees a single packet because no lane is in clock mode where the clock
+ * actually arrives.
+ *
+ *   phy_lanes: six characters, in the order
+ *       CSIXA_L0, CSIXA_L1, CSIXA_L2, CSIXB_L0, CSIXB_L1, CSIXB_L2
+ *     'D' = data lane (CKMODE_EN = 0)
+ *     'C' = clock lane (CKMODE_EN = 1)
+ *     '-' = leave that lane untouched
+ *
+ *   phy_cksel: bitmask of *_CKSEL values, bit 0 -> CSIXA_L0 ... bit 5 -> CSIXB_L2.
+ *
+ * The defaults reproduce the previously hardcoded values exactly, and are also
+ * what tells mtk_mipi_phy_power_on() whether the operator asked for anything:
+ * a port that skips the analog table (mediatek,no-ana-init) stays untouched
+ * unless one of these two differs from its default.
+ */
+static char phy_lanes[8] = "DDCDDD";
+module_param_string(phy_lanes, phy_lanes, sizeof(phy_lanes), 0644);
+MODULE_PARM_DESC(phy_lanes,
+		 "Physical D-PHY lane modes, CSIXA_L0/A_L1/A_L2/B_L0/B_L1/B_L2, C = clock, D = data, - = leave (default DDCDDD)");
+static unsigned int phy_cksel = 0x3f;
+module_param(phy_cksel, uint, 0644);
+MODULE_PARM_DESC(phy_cksel,
+		 "Per lane *_CKSEL bitmask, bit 0 = CSIXA_L0 ... bit 5 = CSIXB_L2 (default 0x3f)");
+
+#define MTK_PHY_LANES_DEFAULT	"DDCDDD"
+#define MTK_PHY_CKSEL_DEFAULT	0x3f
+
+struct mtk_phy_lane_bits {
+	u32 off;		/* MIPI_RX_ANA00_CSIXA, B half shifted */
+	u32 ckmode;
+	u32 cksel;
+};
+
+static const struct mtk_phy_lane_bits mtk_phy_lane_bits[] = {
+	{ 0x0000,	RG_CSIXA_DPHY_L0_CKMODE_EN, RG_CSIXA_DPHY_L0_CKSEL },
+	{ 0x0000,	RG_CSIXA_DPHY_L1_CKMODE_EN, RG_CSIXA_DPHY_L1_CKSEL },
+	{ 0x0000,	RG_CSIXA_DPHY_L2_CKMODE_EN, RG_CSIXA_DPHY_L2_CKSEL },
+	{ CSIXB_OFFSET,	RG_CSIXA_DPHY_L0_CKMODE_EN, RG_CSIXA_DPHY_L0_CKSEL },
+	{ CSIXB_OFFSET,	RG_CSIXA_DPHY_L1_CKMODE_EN, RG_CSIXA_DPHY_L1_CKSEL },
+	{ CSIXB_OFFSET,	RG_CSIXA_DPHY_L2_CKMODE_EN, RG_CSIXA_DPHY_L2_CKSEL },
+};
+
+static bool mtk_phy_lane_override(void)
+{
+	return strcmp(phy_lanes, MTK_PHY_LANES_DEFAULT) != 0 ||
+	       phy_cksel != MTK_PHY_CKSEL_DEFAULT;
+}
+
+/*
+ * Analog front end inspection and override.
+ *
+ * A port that runs with mediatek,no-ana-init keeps whatever the bootloader put
+ * in its slice, and there is no other way to find out what that is: the
+ * register window is not exposed to userspace, and the debugfs dumper that
+ * reads the whole 0xb000 SENINF window reliably wedges the SoC.  Reading the
+ * port's own slice is fine though -- power_on does it for every normal port
+ * through mtk_phy_update_field() -- so dump it there, one device at a time.
+ *
+ * ana_force writes the given value into MIPI_RX_ANA00_CSIXA of both halves.
+ * The main sensor, which works, ends up with 0x00070010 there (its golden
+ * table replay overwrites the lane bits that mtk_mipi_phy_power_on_base() had
+ * just set), so this is the cheapest way to ask "does the ultra wide port
+ * need exactly that too?".
+ */
+static bool ana_dump __read_mostly = false;
+module_param(ana_dump, bool, 0644);
+MODULE_PARM_DESC(ana_dump, "Dump MIPI_RX_ANA00..0x7c of the port's own analog slice on every power on (default 0)");
+
+static unsigned int ana_force __read_mostly = 0xffffffff;
+module_param(ana_force, uint, 0644);
+MODULE_PARM_DESC(ana_force, "Write this value to MIPI_RX_ANA00_CSIXA of both halves on power on; 0xffffffff = leave as is");
+
+/*
+ * Whether to run the analog power up sequence at all.
+ *
+ * The ultra wide angle port carries mediatek,no-ana-init because replaying the
+ * main sensor's captured table through a port whose slice had not been powered
+ * used to wedge the SoC.  Its own slice turns out to be perfectly readable and
+ * writable, though, and it is stuck at MIPI_RX_ANA00_CSIXA = 0 on both halves:
+ * RG_CSIXA_BG_CORE_EN and RG_CSIXA_BG_LPF_EN are clear, so the bandgap never
+ * comes up and the receiver cannot see a lane.  That is what
+ * mtk_mipi_phy_power_on_base() exists to do, and it is exactly what the skip
+ * avoids, so let it be turned back on from userspace without a reflash:
+ *
+ *     echo 1 > /sys/module/phy_mtk_mipi_csi_0_5/parameters/ana_init
+ *
+ * and restart the stream.  -1 keeps following the device tree.
+ */
+static int ana_init = -1;
+module_param(ana_init, int, 0644);
+MODULE_PARM_DESC(ana_init, "1 = full analog power up sequence, 2 = golden table only (write only, no read-modify-write), 0 = never, -1 = follow mediatek,no-ana-init (default)");
+
+static bool mtk_phy_do_ana_init(struct mtk_mipi_cdphy_port *port)
+{
+	return ana_init < 0 ? !port->skip_ana : ana_init != 0;
+}
+
+static bool mtk_phy_ana_golden_only(void)
+{
+	return ana_init == 2;
+}
+
+/*
+ * Slice survey, for finding out which 0x2000 block of the 64 KiB window really
+ * belongs to a port.
+ *
+ * The ports are not equally accessible: the slice the ultra wide angle port is
+ * mapped at can be read but drops most of what is written to it, while the
+ * window base wedges the SoC outright when the main sensor's PHY is down.
+ * ana_probe makes any base address readable and writable from userspace:
+ *
+ *   echo 0x11c84000 > .../ana_probe     # dump that slice on next power on
+ *   echo 0x00070010 > .../ana_probe_wr  # and try writing this to A/B ANA00
+ *
+ * A slice that accepts ana_probe_wr and reads it back is a live PHY.
+ * 0xffffffff disables each half.
+ */
+static unsigned int ana_probe __read_mostly = 0xffffffff;
+module_param(ana_probe, uint, 0644);
+MODULE_PARM_DESC(ana_probe, "Absolute base of an extra analog slice to dump on power on; 0xffffffff = off");
+
+static unsigned int ana_probe_wr __read_mostly = 0xffffffff;
+module_param(ana_probe_wr, uint, 0644);
+MODULE_PARM_DESC(ana_probe_wr, "Value to write to ANA00 of both halves at ana_probe; 0xffffffff = read only");
+
+static void mtk_phy_csi_dump_ana(struct device *dev, void __iomem *base)
+{
+	static const u32 half[2] = { 0x0000, CSIXB_OFFSET };
+	unsigned int h, off;
+
+	for (h = 0; h < 2; h++) {
+		void __iomem *reg = base + half[h];
+
+		for (off = 0; off < 0x80; off += 0x20)
+			dev_info(dev,
+				 "ana %c%02x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+				 h ? 'B' : 'A', off,
+				 readl(reg + off + 0x00), readl(reg + off + 0x04),
+				 readl(reg + off + 0x08), readl(reg + off + 0x0c),
+				 readl(reg + off + 0x10), readl(reg + off + 0x14),
+				 readl(reg + off + 0x18), readl(reg + off + 0x1c));
+	}
+}
+
+static void mtk_phy_csi_probe_slice(struct device *dev)
+{
+	void __iomem *base;
+	u32 a, b;
+
+	if (ana_probe == 0xffffffff)
+		return;
+
+	base = ioremap(ana_probe, 0x2000);
+	if (!base) {
+		dev_warn(dev, "ana probe: cannot map %#010x\n", ana_probe);
+		return;
+	}
+
+	dev_info(dev, "ana probe %#010x:\n", ana_probe);
+	mtk_phy_csi_dump_ana(dev, base);
+
+	if (ana_probe_wr != 0xffffffff) {
+		a = readl(base);
+		b = readl(base + CSIXB_OFFSET);
+		writel(ana_probe_wr, base);
+		writel(ana_probe_wr, base + CSIXB_OFFSET);
+		dev_info(dev, "ana probe wr %#010x: A=%08x (was %08x) B=%08x (was %08x)\n",
+			 ana_probe_wr, readl(base), a,
+			 readl(base + CSIXB_OFFSET), b);
+		writel(a, base);
+		writel(b, base + CSIXB_OFFSET);
+	}
+
+	iounmap(base);
+}
+
+/*
+ * Read only survey of every 0x2000 slice in the analog window.
+ *
+ * Each slice is announced *before* it is touched, so if the kernel stalls on
+ * one of them the last line of the log names the culprit -- accessing a slice
+ * whose PHY is powered down stalls the whole SoC for a minute or two, and that
+ * is the only signal that ever comes back.  Never writes.
+ */
+static bool ana_sweep __read_mostly;
+module_param(ana_sweep, bool, 0644);
+MODULE_PARM_DESC(ana_sweep, "Dump every 0x2000 slice of the analog window on power on, read only (default 0)");
+
+static void mtk_phy_csi_sweep_window(struct device *dev)
+{
+	static const u32 base_addr[] = {
+		0x11c80000, 0x11c82000, 0x11c84000, 0x11c86000,
+		0x11c88000, 0x11c8a000, 0x11c8c000, 0x11c8e000,
+	};
+	unsigned int i;
+
+	if (!ana_sweep)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(base_addr); i++) {
+		void __iomem *base = ioremap(base_addr[i], 0x1000);
+
+		if (!base) {
+			dev_warn(dev, "ana sweep %#010x: cannot map\n", base_addr[i]);
+			continue;
+		}
+
+		dev_info(dev, "ana sweep %#010x: A00=%08x\n",
+			 base_addr[i], readl(base));
+		iounmap(base);
+	}
+}
+
+static void mtk_phy_csi_force_ana(struct device *dev, void __iomem *base)
+{
+	if (ana_force == 0xffffffff)
+		return;
+
+	writel(ana_force, base + MIPI_RX_ANA00_CSIXA);
+	writel(ana_force, base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA);
+	dev_info(dev, "ana force %#010x: A00=%08x B00=%08x\n", ana_force,
+		 readl(base + MIPI_RX_ANA00_CSIXA),
+		 readl(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA));
+}
+
+static void mtk_phy_csi_lane_modes(struct device *dev, void __iomem *base)
+{
+	unsigned int i;
+
+	if (strlen(phy_lanes) != ARRAY_SIZE(mtk_phy_lane_bits)) {
+		dev_warn(dev, "phy_lanes must be %zu characters, got \"%s\"\n",
+			 ARRAY_SIZE(mtk_phy_lane_bits), phy_lanes);
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(mtk_phy_lane_bits); i++) {
+		const struct mtk_phy_lane_bits *bits = &mtk_phy_lane_bits[i];
+		void __iomem *reg = base + bits->off + MIPI_RX_ANA00_CSIXA;
+		u32 val = 0;
+
+		switch (phy_lanes[i]) {
+		case 'C':
+		case 'c':
+			val |= bits->ckmode;
+			break;
+		case 'D':
+		case 'd':
+			break;
+		default:
+			continue;	/* '-' and anything else */
+		}
+
+		if (phy_cksel & BIT(i))
+			val |= bits->cksel;
+
+		mtk_phy_update_bits(reg, bits->ckmode | bits->cksel, val);
+	}
 }
 
 struct mtk_phy_reg {
@@ -362,11 +645,9 @@ static const struct mtk_phy_reg mt6833_phy_golden[] = {
 };
 
 
-static int mtk_mipi_phy_power_on(struct phy *phy)
+static void mtk_mipi_phy_power_on_base(struct mtk_mipi_cdphy_port *port,
+				       void __iomem *base)
 {
-	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
-	void __iomem *base = port->base;
-
 	/*
 	 * The driver currently supports DPHY and CD-PHY phys,
 	 * but the only mode supported is DPHY,
@@ -379,32 +660,13 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	}
 
 	/*
-	 * Lane configuration:
-	 *
-	 * Only 4 data + 1 clock is supported for now with the following mapping:
-	 *
-	 * CSIXA_LNR0 --> D2
-	 * CSIXA_LNR1 --> D0
-	 * CSIXA_LNR2 --> C
-	 * CSIXB_LNR0 --> D1
-	 * CSIXB_LNR1 --> D3
+	 * Which physical lane is the clock is the one wiring property a camera
+	 * module can get wrong in a way nothing else compensates for, so it is
+	 * driver tunable.  The default reproduces the old hardcoded 4D1C
+	 * arrangement bit for bit: CSIXA_LNR0 --> D2, CSIXA_LNR1 --> D0,
+	 * CSIXA_LNR2 --> C, CSIXB_LNR0 --> D1, CSIXB_LNR1 --> D3.
 	 */
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
-
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
-			     RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
-			     RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
-			     RG_CSIXA_DPHY_L2_CKMODE_EN, 0);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
+	mtk_phy_csi_lane_modes(port->dev, base);
 
 	/* Byte clock invert */
 	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, 1);
@@ -437,14 +699,67 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	usleep_range(20, 40);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
+}
 
-	if (port->mt6833) {
-		unsigned int i;
+/*
+ * Only slice 0 of the analog window is touched.  Writing the golden table into
+ * other slices is tolerated, but *reading* one of them wedges the SoC if that
+ * PHY is not powered (mtk_phy_update_field() is a read-modify-write), and the
+ * whole machine dies without a panic -- so never bring up a slice that no
+ * powered camera asked for.
+ */
+static int mtk_mipi_phy_power_on(struct phy *phy)
+{
+	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
+	unsigned int i;
 
-		for (i = 0; i < ARRAY_SIZE(mt6833_phy_golden); i++)
-			writel(mt6833_phy_golden[i].val,
-			       base + mt6833_phy_golden[i].off);
+	if (ana_dump)
+		mtk_phy_csi_dump_ana(port->dev, port->base);
+
+	mtk_phy_csi_force_ana(port->dev, port->base);
+	mtk_phy_csi_probe_slice(port->dev);
+	mtk_phy_csi_sweep_window(port->dev);
+
+	if (!mtk_phy_do_ana_init(port)) {
+		/*
+		 * Leave the golden table alone, but still honour an explicit
+		 * lane override: which physical lane carries the clock is a
+		 * property of the camera module, not board calibration, so a
+		 * module wired differently needs it even on a port whose analog
+		 * state the bootloader already set up.
+		 */
+		if (mtk_phy_lane_override()) {
+			dev_info(port->dev, "lane override: %s cksel=%#x\n",
+				 phy_lanes, phy_cksel);
+			mtk_phy_csi_lane_modes(port->dev, port->base);
+		}
+		dev_info(port->dev, "analog window left as the bootloader set it\n");
+		return 0;
 	}
+
+	if (mtk_phy_ana_golden_only()) {
+		dev_info(port->dev, "analog power up sequence skipped, golden table only\n");
+	} else {
+		mtk_mipi_phy_power_on_base(port, port->base);
+		dev_info(port->dev, "ana init done: A00=%08x B00=%08x\n",
+			 readl(port->base + MIPI_RX_ANA00_CSIXA),
+			 readl(port->base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA));
+	}
+
+	if (!port->mt6833)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(mt6833_phy_golden); i++)
+		writel(mt6833_phy_golden[i].val,
+		       port->base + mt6833_phy_golden[i].off);
+
+	if (!mtk_phy_ana_golden_only())
+		dev_info(port->dev, "ana golden done: A00=%08x B00=%08x\n",
+			 readl(port->base + MIPI_RX_ANA00_CSIXA),
+			 readl(port->base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA));
+
+	if (ana_dump)
+		mtk_phy_csi_dump_ana(port->dev, port->base);
 
 	return 0;
 }
@@ -456,6 +771,9 @@ void mtk_csi_phy_mt6833_apply_vendor(struct phy *phy)
 	void __iomem *base = port->base;
 	unsigned int i;
 
+	if (!mtk_phy_do_ana_init(port))
+		return;
+
 	for (i = 0; i < ARRAY_SIZE(mt6833_phy_golden); i++)
 		writel(mt6833_phy_golden[i].val, base + mt6833_phy_golden[i].off);
 }
@@ -465,6 +783,14 @@ static int mtk_mipi_phy_power_off(struct phy *phy)
 {
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
+
+	/*
+	 * Disabling the bandgap is a read-modify-write, so it has to be skipped
+	 * in golden-only mode: there the port is mapped at the window base and
+	 * reading it may touch a PHY that is not powered.
+	 */
+	if (mtk_phy_ana_golden_only())
+		return 0;
 
 	/* Disable MIPI BG. */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
@@ -524,6 +850,7 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct phy_provider *phy_provider;
 	struct mtk_mipi_cdphy_port *port;
+	struct resource *res;
 	struct phy *phy;
 	int ret;
 	u32 phy_type;
@@ -537,10 +864,27 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 	port->dev = dev;
 	port->mt6833 = of_device_is_compatible(dev->of_node,
 					       "mediatek,mt6833-csi-rx");
+	port->skip_ana = device_property_read_bool(dev, "mediatek,no-ana-init");
 
-	port->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(port->base))
-		return PTR_ERR(port->base);
+	/*
+	 * Do not reserve the region exclusively.  On MT6833 every CSI PHY has its
+	 * own 0x2000 slice of one 64 KiB analog window at 0x11c80000, and the
+	 * MT6833 bring-up code replays a full-window golden table through
+	 * whichever port it powers on, so a second port needs to map a window
+	 * that overlaps the first one.  devm_platform_ioremap_resource() would
+	 * fail that second probe with -EBUSY.
+	 */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res) {
+		dev_err(dev, "no memory resource\n");
+		return -ENODEV;
+	}
+
+	port->base = devm_ioremap(dev, res->start, resource_size(res));
+	if (!port->base) {
+		dev_err(dev, "failed to map %pR\n", res);
+		return -ENOMEM;
+	}
 
 	ret = of_property_read_u32(dev->of_node, "num-lanes", &port->num_lanes);
 	if (ret) {
