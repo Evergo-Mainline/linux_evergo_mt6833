@@ -166,6 +166,18 @@ static void calc_bpl_size_pix_mp(const struct mtk_cam_format_info *fmtinfo,
 
         bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 2);
 
+        /*
+         * Keep a wider stride when userspace asks for one.  The software ISP
+         * imports the capture buffer as a DMA-BUF and samples it on the GPU,
+         * which only accepts a pitch that is a multiple of 64 bytes; 4080
+         * pixels of 8-bit Bayer are 4080 bytes, so it has to be padded to
+         * 4096.  Without this the request was silently overridden and the
+         * import failed, leaving a 12.6 MB copy per frame as the only way in.
+         * The extra columns are written by the engine but never sampled.
+         */
+        if (pix_mp->plane_fmt[0].bytesperline > bpl)
+                bpl = pix_mp->plane_fmt[0].bytesperline;
+
 	for (i = 0; i < pix_mp->num_planes; ++i) {
 		pix_mp->plane_fmt[i].bytesperline = bpl;
 		pix_mp->plane_fmt[i].sizeimage = bpl * pix_mp->height;
