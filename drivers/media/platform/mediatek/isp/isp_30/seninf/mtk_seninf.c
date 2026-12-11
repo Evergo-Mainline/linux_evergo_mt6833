@@ -946,6 +946,32 @@ static bool mt6833_pdaf_mux __read_mostly = false;
 module_param(mt6833_pdaf_mux, bool, 0644);
 MODULE_PARM_DESC(mt6833_pdaf_mux,
 		 "Route cammux5/mux1 to the sensor's VC1 PDAF stream like the vendor stack (default: 0 = main image via mux0/VC0)");
+
+/*
+ * Data lane swizzle, experiment knob only.
+ *
+ * MIPI_RX_CON24_CSI0 (offset 0x0824 inside every SENINF instance window) holds
+ * four nibbles that pick which physical D-PHY lane feeds logical data lane
+ * 0..3.  That is the same thing mtk_seninf_input_setup_csi2_rx() programs from
+ * the DT "data-lanes" property -- except that function never runs on MT6833,
+ * because mtk_seninf_start() takes the mt6833 early return first, so the DT
+ * lane order is silently ignored and only the reset value is in effect.
+ *
+ * Every stock MT6833 snapshot (idle, main streaming, ultra wide streaming)
+ * has this register at zero, so the SoC does work with the reset value and
+ * this is *not* expected to be the fix -- it exists so that a module whose
+ * flex is wired in a different order can be tried without a rebuild:
+ *
+ *   bits 25:24 -> LN0 mux     bits 29:28 -> LN2 mux
+ *   bits 27:26 -> LN1 mux     bits 31:30 -> LN3 mux
+ *
+ * e.g. 0x0e4a0000 walks LN0<-2, LN1<-1, LN2<-3, LN3<-0.
+ * 0xffffffff (the default) leaves the hardware alone.
+ */
+static unsigned int mt6833_lane_mux __read_mostly = 0xffffffff;
+module_param(mt6833_lane_mux, uint, 0644);
+MODULE_PARM_DESC(mt6833_lane_mux,
+		 "Override MIPI_RX_CON24_CSI0 data lane mux (nibbles LN3..LN0 at bits 31:24); 0xffffffff = leave as is");
 /*
  * The CSI2 receiver sits at 0x0a00 inside its own SENINF instance, so these
  * are offsets from input->base.  MT6833_CSI2_BLOCK above is instance 2's
@@ -984,6 +1010,8 @@ struct mt6833_cam_cfg {
 	u32 csi2_opt1;
 	u32 csi2_opt1_off;
 	u32 cammux_chk;
+	u32 mux_win2;		/* 0x0d28 */
+	bool skip_csi2_opt;	/* 0xd0/0xd4 are runtime status here */
 };
 
 static const struct mt6833_cam_cfg mt6833_cams[] = {
@@ -996,6 +1024,7 @@ static const struct mt6833_cam_cfg mt6833_cams[] = {
 		.csi2_opt0 = 0x002b0011, .csi2_opt0_off = 0x20,
 		.csi2_opt1 = 0x00300111, .csi2_opt1_off = 0x24,
 		.cammux_chk = 0x0c000ff0,
+		.mux_win2 = 0x01fd0000,
 	}, {
 		/* IMX355, ultra wide angle: 3280x2464 RAW10 on VC0 */
 		.seninf_id = 4, .phy_port = 2,
@@ -1005,6 +1034,14 @@ static const struct mt6833_cam_cfg mt6833_cams[] = {
 		.csi2_opt0 = 0x00d40000, .csi2_opt0_off = 0xd0,
 		.csi2_opt1 = 0x1004002b, .csi2_opt1_off = 0xd4,
 		.cammux_chk = 0x09a00cd0,
+		.mux_win2 = 0x01990000,
+		/*
+		 * Instance 4 has no DT/VC option word at 0x4a20/0x4a24: the
+		 * stock dump reads zero there and 0x4ad0/0x4ad4 carry what looks
+		 * like received-packet status (they change between two captures
+		 * of the same stream).  Do not write them.
+		 */
+		.skip_csi2_opt = true,
 	},
 };
 
@@ -1023,21 +1060,109 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	unsigned int port = input->pad;
 	unsigned int mux_id = mux->mux_id;
 	unsigned int k = MT6833_CAMSV_CAMMUX;
-	unsigned int off, val;
 	const struct mt6833_cam_cfg *cam = mt6833_cam(port);
 
-	/* TOP PHY control for this CSI port: D-PHY mode. */
-	off = 0x60 + 4 * cam->phy_port;
-	val = readl(priv->base + off);
-	val = (val & ~0x300) | 0x200;
-	val = (val & ~0x1) | 0x2;
-	writel(val, priv->base + off);
-
+	/*
+	 * TOP PHY control for this CSI port, 0x60 + 4 * port.
+	 *
+	 * Stock Android has exactly 1 in the register of the port that is in
+	 * use -- 0x0064 = 1 for the main sensor, 0x0068 = 1 for the ultra wide
+	 * module -- and 0 everywhere else, so bit 0 is the port enable.  This
+	 * used to be a read-modify-write that cleared bit 0 and set bits 1 and
+	 * 9 (0x202).  That went unnoticed for the main sensor because
+	 * mt6833_seninf_golden[] happens to carry 0x064 = 1 and the replay
+	 * below overwrote the bad value; there is no golden entry for 0x068, so
+	 * the ultra wide angle port was left *disabled*.
+	 *
+	 * Write it after the replay so nothing can undo it.
+	 */
 	/* Apply the vendor golden SENINF configuration captured on stock
 	 * Android while the S5KJN1 was streaming. */
-	for (unsigned int gi = 0; gi < ARRAY_SIZE(mt6833_seninf_golden); gi++)
-		writel(mt6833_seninf_golden[gi].val,
-		       priv->base + mt6833_seninf_golden[gi].off);
+	for (unsigned int gi = 0; gi < ARRAY_SIZE(mt6833_seninf_golden); gi++) {
+		u32 goff = mt6833_seninf_golden[gi].off;
+
+		/*
+		 * The snapshot also carries the CSI2 receiver of SENINF instance
+		 * 2 (0x2000..0x2fff).  Replaying it while another camera streams
+		 * switches that receiver on as well, which stock never does --
+		 * see the 0x2200/0x2210/0x2a00.. entries in the full-window diff.
+		 * Keep only the entries that belong to this camera's instance.
+		 */
+		if (goff >= 0x1000 && goff < 0x6000 &&
+		    (goff >> 12) != cam->seninf_id)
+			continue;
+
+		writel(mt6833_seninf_golden[gi].val, priv->base + goff);
+	}
+
+	/*
+	 * TOP PHY port selectors, 0x60 + 4 * port.
+	 *
+	 * Stock Android keeps exactly one of them at 1: while the main sensor
+	 * streams 0x0060 = 0x0068 = 0x006c = 0 and only 0x0064 = 1; while the
+	 * ultra wide streams only 0x0068 = 1.  So the six registers are mutually
+	 * exclusive selects, not independent enables.
+	 *
+	 * This used to write just the bit for the camera being started, which
+	 * was enough for the main sensor because mt6833_seninf_golden[] already
+	 * carries {0x064, 1}.  For the ultra wide that left *both* 0x0064 and
+	 * 0x0068 set, i.e. the selector pointed at the main sensor's PHY while
+	 * the rest of the pipeline was set up for SENINF instance 4.  Clear the
+	 * whole group and then select this camera's port.
+	 */
+	for (unsigned int p = 0; p < 6; p++)
+		writel(p == cam->phy_port, priv->base + 0x60 + 4 * p);
+
+	dev_info(priv->dev,
+		 "top phy ports: 0x60=%#010x 0x64=%#010x 0x68=%#010x 0x6c=%#010x\n",
+		 readl(priv->base + 0x60), readl(priv->base + 0x64),
+		 readl(priv->base + 0x68), readl(priv->base + 0x6c));
+
+	/*
+	 * CSI D-PHY digital tuning.
+	 *
+	 * These four registers repeat in each of the four 0x800 blocks of the
+	 * SENINF window and are identical in every stock snapshot -- camera off,
+	 * main streaming, ultra wide streaming -- so they are static board
+	 * calibration, not per-stream state.  A full-window diff against
+	 * seninf_cam2b.bin shows our kernel still running the reset values:
+	 *
+	 *     offset  stock      ours (before this write)
+	 *     0x8100  0x0000000a 0x00000002
+	 *     0x8244  0x00002105 0x00007147
+	 *     0x8300  0x000004f1 0x000004ff
+	 *     0x8444  0x00000001 0x00000000
+	 *
+	 * Nothing in this driver ever programmed them, so on this board only the
+	 * bootloader had touched the block.  They look like D-PHY timing (HS
+	 * settle / prepare / zero) and are the last configuration difference
+	 * left between this tree and stock.
+	 */
+	{
+		static const struct {
+			u32 off;
+			u32 val;
+		} mt6833_dphy_dig[] = {
+			{ 0x8100, 0x0000000a }, { 0x8244, 0x00002105 },
+			{ 0x8300, 0x000004f1 }, { 0x8444, 0x00000001 },
+			{ 0x8900, 0x0000000a }, { 0x8a44, 0x00002105 },
+			{ 0x8b00, 0x000004f1 }, { 0x8c44, 0x00000001 },
+			{ 0x9100, 0x0000000a }, { 0x9244, 0x00002105 },
+			{ 0x9300, 0x000004f1 }, { 0x9444, 0x00000001 },
+			{ 0x9900, 0x0000000a }, { 0x9a44, 0x00002105 },
+			{ 0x9b00, 0x000004f1 }, { 0x9c44, 0x00000001 },
+		};
+		unsigned int di;
+
+		for (di = 0; di < ARRAY_SIZE(mt6833_dphy_dig); di++)
+			writel(mt6833_dphy_dig[di].val,
+			       priv->base + mt6833_dphy_dig[di].off);
+
+		dev_info(priv->dev,
+			 "dphy dig: 0x8100=%08x 0x8244=%08x 0x8300=%08x 0x8444=%08x\n",
+			 readl(priv->base + 0x8100), readl(priv->base + 0x8244),
+			 readl(priv->base + 0x8300), readl(priv->base + 0x8444));
+	}
 
 	/*
 	 * The TOP mux routing is left exactly as the golden table programmed
@@ -1058,8 +1183,10 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	writel(0x001f0036, ifb + MT6833_CSI2_OFF + 0x04);
 	writel(0, ifb + MT6833_CSI2_OFF + 0x08);
 	writel(0x00000106, ifb + MT6833_CSI2_OFF + 0x10);
-	writel(cam->csi2_opt0, ifb + MT6833_CSI2_OFF + cam->csi2_opt0_off);
-	writel(cam->csi2_opt1, ifb + MT6833_CSI2_OFF + cam->csi2_opt1_off);
+	if (!cam->skip_csi2_opt) {
+		writel(cam->csi2_opt0, ifb + MT6833_CSI2_OFF + cam->csi2_opt0_off);
+		writel(cam->csi2_opt1, ifb + MT6833_CSI2_OFF + cam->csi2_opt1_off);
+	}
 	writel(0x00000100, ifb + MT6833_CSI2_OFF + 0x60);
 	writel(0x00000200, ifb + MT6833_CSI2_OFF + 0x64);
 	writel(0x00000400, ifb + MT6833_CSI2_OFF + 0x68);
@@ -1067,6 +1194,18 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	writel(readl(ifb + MT6833_CSI2_OFF + 0xe0) | (1 << 17),
 	       ifb + MT6833_CSI2_OFF + 0xe0);
 	writel(readl(ifb + 0x0200) | 0x1, ifb + 0x0200);
+
+	/*
+	 * Lane swizzle, only when the admin asked for one.  This is a plain
+	 * write into the instance window, which is safe even while the receiver
+	 * is running; reading it back is fine too, unlike the analog window.
+	 */
+	if (mt6833_lane_mux != 0xffffffff) {
+		writel(mt6833_lane_mux, ifb + 0x0824);
+		dev_info(priv->dev,
+			 "lane mux: 0x0824 <= %#010x reads %#010x\n",
+			 mt6833_lane_mux, readl(ifb + 0x0824));
+	}
 
 	/*
 	 * The D-PHY digital values belong to the port, not to the SoC: the
@@ -1100,10 +1239,8 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 			{ MT6833_MUX_CTRL,   0x00000001 },	/* enable */
 			{ MT6833_MUX_CTRL_1, 0x001f0208 },	/* src/sel */
 			{ 0x0d10,	     0x80000000 },
-			{ 0x0d20,	     0x0c000ff0 },	/* w/h */
-			{ 0x0d28,	     0x01fd0000 },
-			{ 0x0d30,	     0x0c000ff0 },
 		};
+		unsigned long mux_off = 0x1000UL * mux_id;
 		unsigned int mi;
 
 		dev_info(priv->dev,
@@ -1114,12 +1251,35 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 
 		for (mi = 0; mi < ARRAY_SIZE(mt6833_mux_regs); mi++) {
 			writel(mt6833_mux_regs[mi].val,
-			       priv->base + mt6833_mux_regs[mi].off);
-			dev_info(priv->dev, "  mux[%#05x] <= %#010x reads %#010x\n",
-				 mt6833_mux_regs[mi].off,
+			       priv->base + mux_off + mt6833_mux_regs[mi].off);
+			dev_info(priv->dev, "  mux[%#05lx] <= %#010x reads %#010x\n",
+				 (unsigned long)mt6833_mux_regs[mi].off,
 				 mt6833_mux_regs[mi].val,
-				 readl(priv->base + mt6833_mux_regs[mi].off));
+				 readl(priv->base + mux_off +
+				       mt6833_mux_regs[mi].off));
 		}
+
+		/*
+		 * Frame window.  This is *not* the same for every sensor: on
+		 * stock Android, while the ultra wide module streamed, mux0
+		 * held 0x09a00cd0 (2464<<16 | 3280) and 0x01990000, while the
+		 * main sensor leaves 0x0c000ff0 (3072<<16 | 4080) and
+		 * 0x01fd0000.  The mux derives its line and frame boundaries
+		 * from these, so a window that is larger than the incoming
+		 * frame keeps the mux waiting for pixels that never arrive and
+		 * no VS/SOF ever reaches CAMSV -- which is exactly the "start
+		 * logs fine, zero interrupts" symptom seen with the 4080x3072
+		 * window in place.
+		 */
+		writel(cam->cammux_chk, priv->base + mux_off + 0x0d20);
+		writel(cam->mux_win2, priv->base + mux_off + 0x0d28);
+		writel(cam->cammux_chk, priv->base + mux_off + 0x0d30);
+		dev_info(priv->dev,
+			 "  mux win %#010x %#010x %#010x reads %#010x %#010x %#010x\n",
+			 cam->cammux_chk, cam->mux_win2, cam->cammux_chk,
+			 readl(priv->base + mux_off + 0x0d20),
+			 readl(priv->base + mux_off + 0x0d28),
+			 readl(priv->base + mux_off + 0x0d30));
 	}
 
 	/* TOP mux: mux0/1/2 listen to intf 2 (golden 0x03020202). */
@@ -1311,6 +1471,50 @@ static int seninf_initialize_controls(struct mtk_seninf *priv)
 	return 0;
 }
 
+/*
+ * Resolve the SENINF input that belongs to a routing sink pad.
+ *
+ * seninf_init_state() builds a fixed 1:1 routing (sink pad i <-> source pad
+ * nb_inputs + i), so source pad 4 -- the only one wired to CAMSV in this
+ * tree -- is always paired with sink pad 0, i.e. CSI0/PHY port 1.  That is
+ * correct for the main sensor but wrong for the ultra wide module, which
+ * sits on CSI1/PHY port 2 and therefore on sink pad 1: the route hands us
+ * an input whose endpoint was never parsed (its remote sensor node is
+ * disabled or, more generally, lives on another port) so input->base is
+ * NULL and the register writes in mtk_seninf_mt6833_start() fault.
+ *
+ * MT6833 drives both rear cameras through mux0 anyway -- the vendor word for
+ * the ultra wide is TOP_MUX 0x03020104, i.e. mux0 <- SENINF instance 4 -- and
+ * the CAMMUX crossbar is programmed from mux->mux_id, so feeding mux0 from
+ * whichever input is actually bound is what the hardware expects.  Fall back
+ * to the single bound input when the paired one has no source subdev.
+ */
+static struct mtk_seninf_input *
+mtk_seninf_input_for_sink_pad(struct mtk_seninf *priv, u32 sink_pad)
+{
+	struct mtk_seninf_input *input;
+	unsigned int i;
+
+	if (sink_pad >= priv->conf->nb_inputs)
+		return NULL;
+
+	input = &priv->inputs[sink_pad];
+	if (input->source_sd)
+		return input;
+
+	for (i = 0; i < priv->conf->nb_inputs; i++) {
+		if (!priv->inputs[i].source_sd)
+			continue;
+
+		dev_info(priv->dev,
+			 "sink pad %u is unbound, using input %u (%s) instead\n",
+			 sink_pad, i, priv->inputs[i].source_sd->name);
+		return &priv->inputs[i];
+	}
+
+	return input;
+}
+
 /* -----------------------------------------------------------------------------
  * V4L2 Subdev Operations
  */
@@ -1349,8 +1553,13 @@ static int seninf_s_stream(struct v4l2_subdev *sd, unsigned int source_pad,
 		goto unlock;
 	}
 
-	input = &priv->inputs[sink_pad];
+	input = mtk_seninf_input_for_sink_pad(priv, sink_pad);
 	mux = &priv->muxes[source_pad - priv->conf->nb_inputs];
+
+	if (!input) {
+		ret = -EINVAL;
+		goto unlock;
+	}
 
 	if (!on) {
 		if (!priv->is_testmode) {
@@ -1398,6 +1607,92 @@ static int seninf_s_stream(struct v4l2_subdev *sd, unsigned int source_pad,
 		mtk_csi_phy_mt6833_apply_vendor(input->phy);
 		mtk_seninf_mt6833_start(priv, input, mux);
 		dev_info(priv->dev, "mt6833 post-start golden applied\n");
+
+		/*
+		 * In-driver probe.  Reading these through debugfs from user
+		 * space wedges the SoC once the camera clocks are gated, so
+		 * report them here while the runtime PM reference is held:
+		 * whether CSI-2 saw any packet at all, and whether the mux
+		 * produced a frame (0x0da4 counts pixels of the last frame).
+		 */
+		msleep(200);
+		dev_info(priv->dev,
+			 "mt6833 probe: csi2 st=%08x en=%08x ctl=%08x dgb=%08x mux_pix=%08x mux_en=%08x\n",
+			 readl(input->base + SENINF_CSI2_INT_STATUS),
+			 readl(input->base + SENINF_CSI2_INT_EN),
+			 readl(input->base + SENINF_CSI2_CTL),
+			 readl(input->base + SENINF_CSI2_DGB_SEL),
+			 readl(priv->base + 0x1000UL * mux->mux_id + 0x0da4),
+			 readl(priv->base + 0x1000UL * mux->mux_id + MT6833_MUX_CTRL));
+
+		/*
+		 * Full register dump of the CSI2 receiver and of mux0, so the two
+		 * can be diffed word by word against the stock MIUI dumps taken
+		 * while each camera was previewing (dump/android-cam-dumps).
+		 */
+		for (unsigned int row = 0; row < 0x100; row += 0x20) {
+			dev_info(priv->dev,
+				 "csi2 %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+				 row,
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x00),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x04),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x08),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x0c),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x10),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x14),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x18),
+				 readl(input->base + MT6833_CSI2_OFF + row + 0x1c));
+		}
+
+		for (unsigned int row = 0; row < 0x40; row += 0x10) {
+			dev_info(priv->dev,
+				 "mux0 %03x: %08x %08x %08x %08x\n", row,
+				 readl(priv->base + 0x1000UL * mux->mux_id + 0x0d00 + row + 0x0),
+				 readl(priv->base + 0x1000UL * mux->mux_id + 0x0d00 + row + 0x4),
+				 readl(priv->base + 0x1000UL * mux->mux_id + 0x0d00 + row + 0x8),
+				 readl(priv->base + 0x1000UL * mux->mux_id + 0x0d00 + row + 0xc));
+		}
+
+		/*
+		 * Did the data land on a different CSI2 receiver?  Print the
+		 * control, interrupt and packet counters of all six instances
+		 * so a mis-routed stream is visible instead of silently lost.
+		 */
+		for (unsigned int inst = 0; inst < 6; inst++) {
+			void __iomem *ib = priv->base + 0x1000UL * inst + MT6833_CSI2_OFF;
+
+			dev_info(priv->dev,
+				 "csi2 inst%u: ctl=%08x irqst=%08x pkt=%08x en=%08x\n",
+				 inst, readl(ib + 0x00), readl(ib + 0xc8),
+				 readl(ib + 0xdc), readl(ib + 0x10));
+		}
+
+		/*
+		 * Full SENINF window, 0x0000..0x9ffc, eight words per line, so it
+		 * can be turned back into a binary and diffed word by word
+		 * against the stock MIUI dumps (seninf_cam2b.bin).  Everything
+		 * that matters for this bring-up lives below 0xa000: TOP registers
+		 * 0x0000+, the CAMMUX crossbar at 0x0400, the muxes at
+		 * 0x0d00+0x1000*i, the six CSI2 receivers at 0x0a00+0x1000*i and
+		 * the D-PHY digital blocks at 0x8400/0x8c00/0x9400/0x9c00.
+		 *
+		 * Deliberately stop at 0x9ffc: reading past the mapped window is
+		 * what used to wedge the SoC.
+		 */
+		for (unsigned int base_off = 0; base_off < 0xa000; base_off += 0x20) {
+			dev_info(priv->dev,
+				 "seninf %04x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+				 base_off,
+				 readl(priv->base + base_off + 0x00),
+				 readl(priv->base + base_off + 0x04),
+				 readl(priv->base + base_off + 0x08),
+				 readl(priv->base + base_off + 0x0c),
+				 readl(priv->base + base_off + 0x10),
+				 readl(priv->base + base_off + 0x14),
+				 readl(priv->base + base_off + 0x18),
+				 readl(priv->base + base_off + 0x1c));
+		}
+		dev_info(priv->dev, "seninf dump end\n");
 	}
 
 unlock:
