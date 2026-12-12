@@ -639,11 +639,17 @@ static u32 imx355_get_format_code(struct imx355 *imx355)
 	/*
 	 * Only one bayer order is supported.
 	 * It depends on the flip settings.
+	 *
+	 * 8-bit codes on purpose: the CAMSV engine delivers the 10-bit MIPI
+	 * stream as RAW10 << 6 through its 10-bit path, which the libcamera
+	 * soft-ISP statistics (swstats_cpu, yHistogram[64]) reject with an
+	 * out-of-range assertion.  The 8-bit path is what main/front already
+	 * stream through, and it feeds the soft ISP correctly.
 	 */
 	u32 code;
 	static const u32 codes[2][2] = {
-		{ MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10, },
-		{ MEDIA_BUS_FMT_SGBRG10_1X10, MEDIA_BUS_FMT_SBGGR10_1X10, },
+		{ MEDIA_BUS_FMT_SRGGB8_1X8, MEDIA_BUS_FMT_SGRBG8_1X8, },
+		{ MEDIA_BUS_FMT_SGBRG8_1X8, MEDIA_BUS_FMT_SBGGR8_1X8, },
 	};
 
 	code = codes[imx355->vflip->val][imx355->hflip->val];
@@ -855,7 +861,7 @@ static int imx355_entity_init_state(struct v4l2_subdev *subdev,
 	struct v4l2_subdev_format fmt = { };
 
 	fmt.which = sd_state ? V4L2_SUBDEV_FORMAT_TRY : V4L2_SUBDEV_FORMAT_ACTIVE;
-	fmt.format.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	fmt.format.code = MEDIA_BUS_FMT_SRGGB8_1X8;
 	fmt.format.width = supported_modes[0].width;
 	fmt.format.height = supported_modes[0].height;
 
