@@ -1497,8 +1497,11 @@
 			interrupts = <GIC_SPI 226 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&camsys_main CLK_CAM_M_SENINF>,
 				 <&topckgen CLK_TOP_SENINF_SEL>,
+				 <&topckgen CLK_TOP_SENINF1_SEL>,
+				 <&topckgen CLK_TOP_SENINF2_SEL>,
 				 <&topckgen CLK_TOP_CAM_SEL>;
 			clock-names = "cam_seninf", "top_mux_seninf",
+				      "top_mux_seninf1", "top_mux_seninf2",
 				      "top_cam_sel";
 			power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 			status = "disabled";
@@ -1538,7 +1541,16 @@
 						remote-endpoint = <&imx355_out>;
 					};
 				};
-				port@2 { reg = <2>; };
+				port@2 {
+					reg = <2>;
+					phys = <&mipi_csi_rx3>;
+					seninf_in3: endpoint {
+						bus-type = <4>; /* MEDIA_BUS_TYPE_CSI2_DPHY */
+						clock-lanes = <2>;
+						data-lanes = <1 3 0 4>;
+						remote-endpoint = <&ov16a1q_out>;
+					};
+				};
 				port@3 { reg = <3>; };
 				port@4 {
 					reg = <4>;
@@ -1554,43 +1566,52 @@
 			};
 		};
 
-		mipi_csi_rx: phy@11c80000 {
+		/*
+		 * The CSI PHYs sit at a 0x4000 stride from the 64 KiB analog
+		 * window base at 0x11c80000, not 0x2000: a stock dump taken
+		 * while each camera streamed shows the active PHY's ANA00 flip
+		 * to 0x00074713 --
+		 *
+		 *     port 0 (front)      0x11c80000  mipi_csi_rx3
+		 *     port 1 (main)       0x11c84000  mipi_csi_rx
+		 *     port 2 (ultra wide) 0x11c88000  mipi_csi_rx2
+		 *
+		 * Every PHY maps its own 0x4000 block and replays its per port
+		 * stock snapshot (mediatek,mt6833-phy-port selects the table
+		 * in the PHY driver).  The main camera used to own the window
+		 * base with a full window replay; it moved to its real block
+		 * so the front camera can take port 0.
+		 */
+		mipi_csi_rx3: phy@11c80000 {
 			compatible = "mediatek,mt6833-csi-rx";
-			reg = <0 0x11c80000 0 0x10000>;
+			reg = <0 0x11c80000 0 0x4000>;
 			#phy-cells = <0>;
 			num-lanes = <4>;
 			phy-type = <PHY_TYPE_DPHY>;
+			mediatek,mt6833-phy-port = <0>;
 			power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 			status = "disabled";
 		};
 
-		mipi_csi_rx2: phy@11c82000 {
+		mipi_csi_rx: phy@11c84000 {
 			compatible = "mediatek,mt6833-csi-rx";
-			/*
-			 * This port's own 0x2000 slice of the 64 KiB analog window at
-			 * 0x11c80000 (CSIXA at +0x0000, CSIXB at +0x1000).
-			 *
-			 * Mapping the window base instead was tried: even with the
-			 * read-modify-write power up sequence skipped and only the 282
-			 * golden table writes left in, it stalls the whole SoC, because
-			 * the main sensor's PHY is powered down whenever only the ultra
-			 * wide angle streams.  Accessing a powered down slice of this
-			 * window hangs on writes as well as reads.
-			 */
-			reg = <0 0x11c82000 0 0x2000>;
+			reg = <0 0x11c84000 0 0x4000>;
 			#phy-cells = <0>;
 			num-lanes = <4>;
 			phy-type = <PHY_TYPE_DPHY>;
+			mediatek,mt6833-phy-port = <1>;
 			power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
-			/*
-			 * Nothing in this tree has ever observed the MT6833 CSI PHY
-			 * analog window on a working stock Android: the vendor's
-			 * imgsensor driver maps 0x11c80000 and then never writes it,
-			 * so the bootloader is the only thing that programs it.  Leave
-			 * that state alone for this port instead of stamping the main
-			 * sensor's captured values over it.
-			 */
-			mediatek,no-ana-init;
+			status = "disabled";
+		};
+
+		mipi_csi_rx2: phy@11c88000 {
+			compatible = "mediatek,mt6833-csi-rx";
+			reg = <0 0x11c88000 0 0x4000>;
+			#phy-cells = <0>;
+			num-lanes = <4>;
+			phy-type = <PHY_TYPE_DPHY>;
+			mediatek,mt6833-phy-port = <2>;
+			power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 			status = "disabled";
 		};
 

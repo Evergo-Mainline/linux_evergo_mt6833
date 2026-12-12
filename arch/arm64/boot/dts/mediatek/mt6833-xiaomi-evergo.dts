@@ -2044,12 +2044,8 @@
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
 		assigned-clock-rates = <24000000>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
-		/*
-		 * Enabled for the analog slice sweep: ana_sweep reads ANA00 of every
-		 * 0x2000 slice in the CSI PHY window and names the address first, so
-		 * a stall points at the culprit.  See CAMERA-ULTRAWIDE.md.
-		 */
 		status = "okay";
+
 		port {
 			s5kjn1_out: endpoint {
 				data-lanes = <1 2 3 4>;
@@ -2070,6 +2066,48 @@
  * pipeline.
  */
 &i2c4 {
+	/*
+	 * Front camera.  The vendor stack drives it as cam1 through the
+	 * imgsensor framework (ov16a1qofilm / ov16a1qqtech); it shares the
+	 * WL2866D LDO2 rails with the ultra wide module.
+	 *
+	 * Reset is GPIO60 and the MCLK pad is CMMCLK3 on GPIO52
+	 * (cust_evergo_camera.dtsi camera_pins_cam1_*), which is fed by
+	 * camtg4 -- the numbering offset seen on the other cameras.
+	 */
+	ov16a1q: camera@10 {
+		compatible = "ovti,ov16a1q";
+		/* vendor imgsensor tables store the 8-bit address (0x20 >> 1) */
+		reg = <0x10>;
+		/* Front-facing module (V4L2_CAMERA_ORIENTATION_FRONT = 0). */
+		orientation = <0>;
+		reset-gpios = <&pio 60 GPIO_ACTIVE_LOW>;
+
+		avdd-supply = <&wl2866d_avdd2>;
+		dvdd-supply = <&wl2866d_dvdd2>;
+		dovdd-supply = <&mt6359_vcamio_ldo_reg>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&camera_pins_cam1_mclk_2ma &camera_pins_cam1_rst_1>;
+
+		clocks = <&topckgen CLK_TOP_CAMTG4_SEL>,
+			 <&camsys_main CLK_CAM_M_CAMTG>,
+			 <&camsys_main CLK_CAM_M_SENINF>;
+		clock-names = "xvclk", "camsys_camtg", "camsys_seninf";
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
+		assigned-clock-rates = <24000000>;
+		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
+		status = "okay";
+
+		port {
+			ov16a1q_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <378000000>;
+			};
+		};
+	};
+
 	imx355: camera@1a {
 		compatible = "sony,imx355";
 		/* vendor imgsensor tables store the 8-bit address (0x34 >> 1) */
@@ -2107,12 +2145,14 @@
 		assigned-clock-rates = <24000000>;
 		power-domains = <&spm MT6833_POWER_DOMAIN_CAM>;
 		/*
-		 * Off until the CSI PHY analog side of this port can be powered: see
-		 * CAMERA-ULTRAWIDE.md.  Every register in the SENINF window already
-		 * matches a stock streaming snapshot, so the remaining difference is
-		 * the analog front end, whose slice cannot be reached from Linux.
+		 * Verified working since b665: the PHY really sits at 0x11c88000
+		 * (0x4000 stride), and the per port golden table replays the stock
+		 * snapshot of its analog block.  Since b667 the SENINF routing
+		 * picks the active camera by its enabled media link, so this node
+		 * can stay on next to the main and front sensors; the cameras
+		 * time-share the single CAMSV instance.  See CAMERA-ULTRAWIDE.md.
 		 */
-		status = "disabled";
+		status = "okay";
 		port {
 			imx355_out: endpoint {
 				data-lanes = <1 2 3 4>;
@@ -2125,10 +2165,14 @@
 /*
  * Mainline V4L2 capture path:  sensor -> seninf -> camsv3 -> /dev/video.
  *
- * These three have to be on together with the s5kjn1 node above; mt6833.dtsi
- * already carries the endpoint links (seninf_in1 <- &s5kjn1_out and
- * seninf_out4 -> &camsv3_in), so no media-ctl plumbing is needed to build the
- * pipeline -- only the formats and the link enable at stream time.
+ * The three sensor nodes (s5kjn1, imx355, ov16a1q) plus the SENINF and
+ * CAMSV blocks have to be on together; mt6833.dtsi already carries the
+ * endpoint links (seninf_in1 <- &s5kjn1_out, seninf_in2 <- &imx355_out,
+ * seninf_in3 <- &ov16a1q_out and seninf_out4 -> &camsv3_in), so no
+ * media-ctl plumbing is needed to build the pipelines -- only the formats
+ * and the link enable at stream time.  All three cameras time-share mux0
+ * and cammux5; libcamera enables the active sensor's media link and
+ * mtk_seninf picks that input at stream time.
  *
  * camraw (CAM_A) stays off: the vendor ISP6S driver owns that block.
  */
@@ -2138,6 +2182,11 @@
 
 /* Second receiver, for the ultra wide angle module. */
 &mipi_csi_rx2 {
+	status = "okay";
+};
+
+/* Third receiver, for the front camera (PHY port 0). */
+&mipi_csi_rx3 {
 	status = "okay";
 };
 

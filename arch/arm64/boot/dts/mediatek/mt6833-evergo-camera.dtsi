@@ -75,6 +75,41 @@
 	};
 
 	/*
+	 * Front camera: reset on GPIO60, MCLK is CMMCLK3 on GPIO52.
+	 * Values copied from the vendor imgsensor pinctrl
+	 * (cust_evergo_camera.dtsi camera_pins_cam1_*).
+	 */
+	camera_pins_cam1_rst_0: cam1-rst0 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>;
+			slew-rate = <1>;
+			output-low;
+		};
+	};
+
+	camera_pins_cam1_rst_1: cam1-rst1 {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>;
+			slew-rate = <1>;
+			output-high;
+		};
+	};
+
+	camera_pins_cam1_mclk_off: cam1-mclk-off {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO52__FUNC_GPIO52>;
+			drive-strength = <1>;
+		};
+	};
+
+	camera_pins_cam1_mclk_2ma: cam1-mclk-2ma {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO52__FUNC_CMMCLK3>;
+			drive-strength = <0>;
+		};
+	};
+
+	/*
 	 * Ultra wide angle module: reset on GPIO58, MCLK is CMMCLK2 on GPIO51.
 	 * Values copied from the vendor imgsensor pinctrl, which is what the
 	 * stock stack used to bring this sensor up.
