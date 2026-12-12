@@ -373,12 +373,34 @@ start_streaming: sel=1 fll=2615 llp=3672 lanes=3 inck=0x1800 ivtpck=5 sysdiv=1 m
 
 ### 7.6 下一步只能是硬件
 
-软件侧已经穷尽。要往下走必须先回答「传感器到底有没有在发」：
+~~软件侧已经穷尽。要往下走必须先回答「传感器到底有没有在发」：~~
 
-1. 逻辑分析仪测 **GPIO51 (CMMCLK2)**：开流时有没有 24 MHz 方波；
-2. 再测 MIPI clock lane：有没有 HS 突发；
-3. 若两者都有 ⇒ 才需要回到 lane 映射/PHY 上电；
-   若 MCLK 没有 ⇒ 问题在时钟门控或模块供电，与 SENINF/PHY 全部无关。
+**2026-12-12 已解决，不需要硬件测量。** 根因是 **CSI PHY 地址错了**：
+
+- 三个 PHY 以 **0x4000 步进**排布：前摄 `0x11c80000`、主摄 `0x11c84000`、
+  **超广角 `0x11c88000`**（不是此前假设的 0x2000 步进）。
+- 证据：在 stock MIUI 上开三个相机分别 dump 了整窗 ANA（`dump_ana` 工具，
+  复用厂商 `/dev/seninf` 的 mmap）。每个相机的 PHY 块在其出流时 ANA00 变为
+  `0x00074713`，其余为 `0x00074710`——"活跃签名"跟着相机走，直接标出地址。
+- 我们一直把超广角映到 `0x11c82000`：那不是 PHY，读是 0、写被丢。
+  主摄能工作纯属 golden 整窗回放覆盖了它真正的块 `0x4000`。
+
+**b665 修复**（已实测通过）：
+- `mipi_csi_rx2` reg → `0x11c88000`（0x4000），加 `mediatek,uw-phy`
+- PHY 驱动新增 `mt6833_uw_phy_golden[]`（106 条 = stock 出流时该块的完整快照），
+  按 `uw_phy` 标志在 power_on 时回放
+
+实测（b665）：`ana golden done: A00=00074713`，`csi2 inst4: irqst=00000324
+pkt=026a0067`，gst 90 帧 1.4 s 收完 `rc=0`。**超广角出图。**
+
+b666 恢复主摄配置（超广角修复保留在树里，DT 一行切换）。
+
+### 7.7 剩余工作
+1. **共存**：SENINF routing 仍硬编码 sink 0 → 主摄；要让两摄同开，需按
+   §9 方案 C 实施（cammux 分派、路由按端口）。
+2. **前摄 OV16A1Q**：PHY = `0x11c80000`（已确认），按 `CAMERA-FRONT.md` 移植驱动。
+3. 主摄的 PHY 映射其实也该从 `0x11c80000` 改成 `0x11c84000`（现在靠整窗回放
+   兜底），一并做能同时解放前摄的 `0x11c80000`。
 
 ---
 
@@ -490,6 +512,51 @@ start_streaming: sel=1 fll=2615 llp=3672 lanes=3 inck=0x1800 ivtpck=5 sysdiv=1 m
 2. 再做方案 C 的 DT 与 §9.3 表里 1–5 项（都是机械改动，可一次提交）。
 3. 用 `capfps` 分别验证两个 `/dev/video*` 独立出流，再验证同时开流。
 4. 最后处理 §9.4 的 mux1 SRC_SEL 与 IOMMU 端口。
+
+### 9.6 实施状态（b667 起，b677 三摄全部验证通过）
+
+§9.3 的**驱动侧全部条目（2–7）**已完成，外加前摄 OV16A1Q 支持，三颗相机
+**分时复用**同一个 `camsv3`：
+
+| # | 状态 | 说明 |
+|---|---|---|
+| 1 | ⏳ 未做 | `cammux` 仍取常量 `MT6833_CAMSV_CAMMUX = 5`。单 CAMSV 分时模式下三颗都用 cammux5，不需要它；做双 CAMSV（camsv4）时再补字段并把 `k` 参数化 |
+| 2 | ✅ | CAMMUX 选源按**字节**读改写：4 个 cammux/字，字索引 `k/4`、字节索引 `k%4`（cammux5 → `0x0404` 字节 1） |
+| 3 | ✅ | `0x0410` 使能改为读改写 `|= BIT(0) \| BIT(k)` |
+| 4 | ✅ | TOP mux `0x0010` 改为按字节读改写：第 `mux_id` 字节 ← `cam->seninf_id` |
+| 5 | ✅ | 删掉 `writel(0, 0x1d00)` 的 mux1 清零 |
+| 6 | ✅ | `mtk_seninf_input_for_sink_pad()` 回退只在"恰好一个已绑定"时生效 |
+| 7 | ✅ | golden 表摘除 `{0x064, 1}`，PHY port 使能已由 `0x60+4*port` 全组清-单点置逻辑覆盖 |
+
+额外的共存关键改动（比 §9.3 更进一步）：
+
+* **`mtk_seninf_linked_input()`**：开流时扫描 SENINF 实体的媒体链路，选"传感器侧
+  link 被使能"的那个 sink。libcamera 的 simple pipeline 只使能当前相机的链路，
+  这是三颗相机都在 DTS 里 `okay` 之后唯一可靠的选路依据（routing 表是静态 1:1）。
+* **`priv->stream_input`**：开流时记录实际选中的 input，关流时按记录关——
+  关流时 libcamera 可能已先把 link 拆掉，靠 link 再找一次会关错相机。
+* **前摄** `mt6833_cams[2]`：`seninf_id=0, phy_port=0`，phy_dig/phy_8430 暂抄主摄
+  （没有 stock 的 front SENINF dump 可对齐），`skip_csi2_opt=true`，
+  窗口按 2304×1728 配 `0x06c00900`。详见 `CAMERA-FRONT.md`。
+* **PHY 驱动三路化**：`mediatek,mt6833-phy-port`（0 前 / 1 主 / 2 超广）选择
+  各自从 stock dump 提取的 per-port ANA 表；主摄从"0x11c80000 整窗回放"迁移到
+  自己的 0x11c84000 块，把窗口基址让给前摄（`mipi_csi_rx3`）。
+
+验证时按顺序：主摄回归 → 超广角 → 前摄，三颗各自单独开流后再试交替开流。
+
+### 9.7 b677 三摄实测（全部通过）
+
+| 相机 | mbus（setup） | 通路 | 结果 |
+|---|---|---|---|
+| 主摄 s5kjn1 | 0x3002 (SGBRG8) | PAK=0x48 | 30 帧/1.59s |
+| 超广 imx355 | 0x3014 (SRGGB8) | PAK=0x48 | 30 帧/1.28s |
+| 前摄 ov16a1q | 0x3001 (SBGGR8) | PAK=0x48 | 30 帧/0.72s |
+
+* 8 轮三摄轮流开/关压测零断言、零 Oops。
+* 超广从 b667 起的 10-bit 通路（PAK=0x6，RAW10<<6）在 b676 暴露 soft-ISP
+  `yHistogram[64]` OOB 断言；b677 把 `imx355` 改声明 8-bit 码型后统一到
+  PAK=0x48 通路。
+* 停流竞态修复见 `CAMERA-FRONT.md` §3（IRQ 守卫清状态，不清会整机硬死）。
 
 ## 10. 运行时 lane 实验开关（b655）
 
