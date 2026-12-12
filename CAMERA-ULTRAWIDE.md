@@ -553,6 +553,9 @@ b666 恢复主摄配置（超广角修复保留在树里，DT 一行切换）。
 | 前摄 ov16a1q | 0x3001 (SBGGR8) | PAK=0x48 | 30 帧/0.72s |
 
 * 8 轮三摄轮流开/关压测零断言、零 Oops。
+* 超广 3264x2448 连续流 **20 分钟**（b677）：零断言、零 sequence 错误、
+  无 irq storm / Oops / panic，csirq 持续增长，设备 uptime 连续 —— DMA 16 字节
+  对齐与停流守卫两处修复均通过长稳验收。
 * 超广从 b667 起的 10-bit 通路（PAK=0x6，RAW10<<6）在 b676 暴露 soft-ISP
   `yHistogram[64]` OOB 断言；b677 把 `imx355` 改声明 8-bit 码型后统一到
   PAK=0x48 通路。
