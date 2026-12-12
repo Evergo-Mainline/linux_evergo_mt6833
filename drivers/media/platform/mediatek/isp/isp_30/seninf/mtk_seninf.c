@@ -182,6 +182,10 @@ struct mtk_seninf {
 	struct phy *phy[5];
 	unsigned int num_clks;
 	struct clk_bulk_data *clks;
+	/* MT6833 has three SENINF clock domains; the bulk list only covers
+	 * the first, these two optional handles cover the other two. */
+	struct clk *seninf1_clk;
+	struct clk *seninf2_clk;
 	void __iomem *base;
 
 	struct media_device media_dev;
@@ -198,6 +202,22 @@ struct mtk_seninf {
 
 	bool is_testmode;
 	bool mt6833;
+	/*
+	 * The sink pad whose format libcamera configured last.  The media
+	 * links of all bound sensors stay enabled all the time (nothing
+	 * toggles them per camera), so the enabled-link lookup used before
+	 * always picked the first sensor; the format write is the only
+	 * per-camera signal there is.  -1 = none yet.
+	 */
+	int last_fmt_sink;
+	/*
+	 * The input that seninf_s_stream() started for source pad 4.  The
+	 * routing table is static and pairs that pad with sink 0, so a second
+	 * camera (ultra wide / front) is picked by its enabled media link;
+	 * the stop call has to land on the same input even if the link was
+	 * torn down in between.
+	 */
+	struct mtk_seninf_input *stream_input;
 	struct dentry *dbg;
 };
 
@@ -786,7 +806,12 @@ static const struct mt6833_seninf_reg mt6833_seninf_golden[] = {
 	{ 0x0008, 0x32100000 },
 	{ 0x0010, 0x03020202 },
 	{ 0x0014, 0x00000004 },
-	{ 0x0064, 0x00000001 },
+	/*
+	 * No {0x0064, 1} here: the TOP PHY port selectors 0x60..0x74 are
+	 * written per camera from cam->phy_port in mtk_seninf_mt6833_start(),
+	 * and replaying the snapshot value would briefly enable the main
+	 * sensor's PHY while a different camera is starting.
+	 */
 	{ 0x0080, 0x00000100 },
 	{ 0x0084, 0x00000100 },
 	{ 0x00f8, 0x00ff0000 },
@@ -1011,6 +1036,7 @@ struct mt6833_cam_cfg {
 	u32 csi2_opt1_off;
 	u32 cammux_chk;
 	u32 mux_win2;		/* 0x0d28 */
+	u32 mux_win3;		/* 0x0d30 */
 	bool skip_csi2_opt;	/* 0xd0/0xd4 are runtime status here */
 };
 
@@ -1025,6 +1051,7 @@ static const struct mt6833_cam_cfg mt6833_cams[] = {
 		.csi2_opt1 = 0x00300111, .csi2_opt1_off = 0x24,
 		.cammux_chk = 0x0c000ff0,
 		.mux_win2 = 0x01fd0000,
+		.mux_win3 = 0x0c000ff0,
 	}, {
 		/* IMX355, ultra wide angle: 3280x2464 RAW10 on VC0 */
 		.seninf_id = 4, .phy_port = 2,
@@ -1035,12 +1062,34 @@ static const struct mt6833_cam_cfg mt6833_cams[] = {
 		.csi2_opt1 = 0x1004002b, .csi2_opt1_off = 0xd4,
 		.cammux_chk = 0x09a00cd0,
 		.mux_win2 = 0x01990000,
+		.mux_win3 = 0x09a00cd0,
 		/*
 		 * Instance 4 has no DT/VC option word at 0x4a20/0x4a24: the
 		 * stock dump reads zero there and 0x4ad0/0x4ad4 carry what looks
 		 * like received-packet status (they change between two captures
 		 * of the same stream).  Do not write them.
 		 */
+		.skip_csi2_opt = true,
+	}, {
+		/*
+		 * OV16A1Q, front camera: 2304x1728 RAW10 on VC0.
+		 *
+		 * PHY port 0 / SENINF instance 0, i.e. the first analog window
+		 * at 0x11c80000 -- the same address the main sensor used before
+		 * it moved to port 1.  The per-port values below come from the
+		 * stock seninf_cam1.bin dump (front previewing): the D-PHY
+		 * digital words are identical to the main sensor's, the mux
+		 * window 0x0d28 reads zero, 0x0d30 carries 0x011f0000, and
+		 * 0x0ad0/0x0ad4 are packet status like on instance 4 -- there
+		 * is no readable DT/VC option word, so do not write one.
+		 */
+		.seninf_id = 0, .phy_port = 0,
+		.phy_dig = 0x00080280, .phy_dig2 = 0x00080280,
+		.phy_8430 = 0x00000315, .phy_8c40 = 1,
+		.top_mux = 0x03020200,
+		.cammux_chk = 0x06c00900,	/* 1728<<16 | 2304 */
+		.mux_win2 = 0x00000000,
+		.mux_win3 = 0x011f0000,
 		.skip_csi2_opt = true,
 	},
 };
@@ -1273,10 +1322,10 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 		 */
 		writel(cam->cammux_chk, priv->base + mux_off + 0x0d20);
 		writel(cam->mux_win2, priv->base + mux_off + 0x0d28);
-		writel(cam->cammux_chk, priv->base + mux_off + 0x0d30);
+		writel(cam->mux_win3, priv->base + mux_off + 0x0d30);
 		dev_info(priv->dev,
 			 "  mux win %#010x %#010x %#010x reads %#010x %#010x %#010x\n",
-			 cam->cammux_chk, cam->mux_win2, cam->cammux_chk,
+			 cam->cammux_chk, cam->mux_win2, cam->mux_win3,
 			 readl(priv->base + mux_off + 0x0d20),
 			 readl(priv->base + mux_off + 0x0d28),
 			 readl(priv->base + mux_off + 0x0d30));
@@ -1316,18 +1365,57 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	/* The TOP mux word differs per camera: mux0 follows the CSI2 instance. */
 	writel(cam->top_mux, priv->base + MT6833_TOP_MUX_CTRL);
 
+	/*
+	 * Byte-wise read-modify-write on top: byte mux_id of 0x0010 carries
+	 * the SENINF instance mux mux_id listens to, and the bytes belong to
+	 * different muxes, so a whole-word write for one camera can clobber
+	 * the routing of another stream that is already running.  This keeps
+	 * the known-good per-camera base word (0x03020202) intact and only
+	 * repoints the byte this stream owns.
+	 */
+	{
+		u32 top = readl(priv->base + MT6833_TOP_MUX_CTRL);
+
+		top &= ~(0xffu << (8 * mux_id));
+		top |= (cam->seninf_id & 0xf) << (8 * mux_id);
+		writel(top, priv->base + MT6833_TOP_MUX_CTRL);
+		dev_info(priv->dev,
+			 "top mux 0x0010: mux%u <- seninf %u, now %#010x\n",
+			 mux_id, cam->seninf_id, top);
+	}
+
 	writel(0x03020100, priv->base + MT6833_CAM_MUX_CTRL);
 	if (mt6833_pdaf_mux) {
 		/* Vendor crossbar: cammux5 <- 1, everyone else keeps its source. */
 		writel(0x07060104, priv->base + MT6833_CAM_MUX_CTRL + 4);
 	} else {
-		/* cammux5 follows whichever mux the driver actually allocated. */
-		writel(0x07060000 | (u32)(mux_id & 0xf) << 8 | 0x04,
-		       priv->base + MT6833_CAM_MUX_CTRL + 4);
+		/*
+		 * cammux k follows whichever mux the driver actually allocated.
+		 *
+		 * The crossbar words hold one source BYTE per cammux, four
+		 * cammuxes per word:
+		 *
+		 *     0x0400 = cammux0..3   (stock 0x03020100: cammuxN <- N)
+		 *     0x0404 = cammux4..7   (stock 0x07060104: cammux5 <- 1,
+		 *                            the PDAF mux, everyone else <- itself)
+		 *
+		 * Byte-wise read-modify-write so the other cammuxes -- cammux0
+		 * feeds CAM_A, cammux6 carries the ultra wide window on stock --
+		 * keep their sources when a second camera streams.
+		 */
+		unsigned int cw = k / 4;	/* crossbar word index */
+		unsigned int cb = k % 4;	/* byte index inside the word */
+		u32 cm = readl(priv->base + MT6833_CAM_MUX_CTRL + 4 * cw);
+
+		cm &= ~(0xffu << (8 * cb));
+		cm |= (mux_id & 0xff) << (8 * cb);
+		writel(cm, priv->base + MT6833_CAM_MUX_CTRL + 4 * cw);
 	}
 	writel(0x0b0a0908, priv->base + MT6833_CAM_MUX_CTRL + 8);
 	writel(0x0f0e0d0c, priv->base + MT6833_CAM_MUX_CTRL + 12);
-	writel(0x0000e021, priv->base + 0x0410);
+	/* Enable only the cammuxes this stream uses, keep cammux0 (CAM_A). */
+	writel(readl(priv->base + 0x0410) | (BIT(0) | BIT(k)),
+	       priv->base + 0x0410);
 
 	/* cammux0 (-> CAM_A): VC0, RAW10, our size. */
 	writel(0x002b0003, priv->base + MT6833_CAM_MUX_OPT);
@@ -1353,6 +1441,11 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 	 * * i, and 0x1d00 + 0x1a004000 = 0x1a005d00).  On stock it is the mux
 	 * that feeds cammux5/CAMSV, configured with SRC_SEL 9 rather than 8,
 	 * i.e. it watches the sensor's second virtual channel.
+	 *
+	 * Mux1 is never force-disabled here: with several sensors bound the
+	 * media controller can allocate mux1 for a second stream, and writing
+	 * a zero over it would kill that stream's frame window.  The window
+	 * registers below already pin mux1 to the pdaf geometry when needed.
 	 */
 	if (mt6833_pdaf_mux) {
 		/* Vendor mux1: same shape as mux0, selector +1, 636x3056. */
@@ -1367,8 +1460,6 @@ static void mtk_seninf_mt6833_start(struct mtk_seninf *priv,
 		dev_info(priv->dev,
 			 "mt6833 pdaf mux: mux1 on, cammux5 <- 1 (VC1/DT 0x30 636x3056), 0x1d04=%08x\n",
 			 readl(priv->base + 0x1d04));
-	} else if (mux->base != priv->base + 0x1d00) {
-		writel(0x00000000, priv->base + 0x1d00);
 	}
 
 	dev_info(priv->dev,
@@ -1477,23 +1568,24 @@ static int seninf_initialize_controls(struct mtk_seninf *priv)
  * seninf_init_state() builds a fixed 1:1 routing (sink pad i <-> source pad
  * nb_inputs + i), so source pad 4 -- the only one wired to CAMSV in this
  * tree -- is always paired with sink pad 0, i.e. CSI0/PHY port 1.  That is
- * correct for the main sensor but wrong for the ultra wide module, which
- * sits on CSI1/PHY port 2 and therefore on sink pad 1: the route hands us
- * an input whose endpoint was never parsed (its remote sensor node is
- * disabled or, more generally, lives on another port) so input->base is
- * NULL and the register writes in mtk_seninf_mt6833_start() fault.
+ * correct for the main sensor but wrong for the ultra wide and front
+ * cameras, which sit on other sink pads.  MT6833 drives every camera
+ * through mux0 anyway (TOP_MUX byte 0 <- seninf id) and the CAMMUX
+ * crossbar is programmed from mux->mux_id, so feeding mux0 from whichever
+ * input is actually bound is what the hardware expects.
  *
- * MT6833 drives both rear cameras through mux0 anyway -- the vendor word for
- * the ultra wide is TOP_MUX 0x03020104, i.e. mux0 <- SENINF instance 4 -- and
- * the CAMMUX crossbar is programmed from mux->mux_id, so feeding mux0 from
- * whichever input is actually bound is what the hardware expects.  Fall back
- * to the single bound input when the paired one has no source subdev.
+ * With several sensors bound at once the old fallback (grab the first
+ * bound input) would silently route the wrong camera, so it only fires
+ * when exactly one input is bound.  Callers that need the *active* camera
+ * should use mtk_seninf_linked_input(), which checks the enabled media
+ * links instead.
  */
 static struct mtk_seninf_input *
 mtk_seninf_input_for_sink_pad(struct mtk_seninf *priv, u32 sink_pad)
 {
 	struct mtk_seninf_input *input;
-	unsigned int i;
+	struct mtk_seninf_input *bound = NULL;
+	unsigned int i, nbound = 0;
 
 	if (sink_pad >= priv->conf->nb_inputs)
 		return NULL;
@@ -1505,14 +1597,54 @@ mtk_seninf_input_for_sink_pad(struct mtk_seninf *priv, u32 sink_pad)
 	for (i = 0; i < priv->conf->nb_inputs; i++) {
 		if (!priv->inputs[i].source_sd)
 			continue;
+		nbound++;
+		bound = &priv->inputs[i];
+	}
 
+	if (nbound == 1) {
 		dev_info(priv->dev,
 			 "sink pad %u is unbound, using input %u (%s) instead\n",
-			 sink_pad, i, priv->inputs[i].source_sd->name);
-		return &priv->inputs[i];
+			 sink_pad, bound->pad, bound->source_sd->name);
+		return bound;
 	}
 
 	return input;
+}
+
+/*
+ * Find the SENINF input whose media link to a sensor is enabled.
+ *
+ * libcamera's simple pipeline enables the sensor -> SENINF link for the
+ * camera that is about to stream and disables the others, which is the
+ * only reliable way to tell the three CSI ports apart at run time: the
+ * routing table is static and the subdev endpoint strings are not part of
+ * the ABI.  Return NULL when no such link exists so the caller can fall
+ * back to the routing-table input.
+ */
+static struct mtk_seninf_input *
+mtk_seninf_linked_input(struct mtk_seninf *priv)
+{
+	struct media_entity *entity = &priv->subdev.entity;
+	struct media_link *link;
+
+	list_for_each_entry(link, &entity->links, list) {
+		struct mtk_seninf_input *input;
+
+		if (!(link->flags & MEDIA_LNK_FL_ENABLED))
+			continue;
+		if (link->sink->entity != entity)
+			continue;
+		if (link->sink->index >= priv->conf->nb_inputs)
+			continue;
+		input = &priv->inputs[link->sink->index];
+		if (!input->source_sd)
+			continue;
+		if (link->source->entity != &input->source_sd->entity)
+			continue;
+		return input;
+	}
+
+	return NULL;
 }
 
 /* -----------------------------------------------------------------------------
@@ -1553,15 +1685,27 @@ static int seninf_s_stream(struct v4l2_subdev *sd, unsigned int source_pad,
 		goto unlock;
 	}
 
-	input = mtk_seninf_input_for_sink_pad(priv, sink_pad);
 	mux = &priv->muxes[source_pad - priv->conf->nb_inputs];
 
-	if (!input) {
-		ret = -EINVAL;
-		goto unlock;
-	}
-
 	if (!on) {
+		/*
+		 * Stop the input that was started, not the one the static
+		 * routing table happens to name: libcamera tears the sensor
+		 * links down around stream-off, and with several sensors
+		 * bound the routing fallback could otherwise stop the wrong
+		 * camera (or none at all).
+		 */
+		input = priv->stream_input;
+		if (!input)
+			input = mtk_seninf_input_for_sink_pad(priv, sink_pad);
+		if (!input || !input->source_sd) {
+			dev_err(priv->dev, "no input bound for source pad %u\n",
+				source_pad);
+			ret = -EINVAL;
+			goto unlock;
+		}
+		priv->stream_input = NULL;
+
 		if (!priv->is_testmode) {
 			source = input->source_sd;
 			ret = v4l2_subdev_call(source, video, s_stream, 0);
@@ -1575,6 +1719,27 @@ static int seninf_s_stream(struct v4l2_subdev *sd, unsigned int source_pad,
 		pm_runtime_put(priv->dev);
 		goto unlock;
 	}
+
+	/*
+	 * Pick the input whose sink pad libcamera configured last (the format
+	 * write is the per-camera signal; see seninf_set_fmt()).  Fall back to
+	 * the enabled media link and then to the static route, which is what
+	 * covers plain v4l2src users that never touch subdev formats.
+	 */
+	input = NULL;
+	if (priv->last_fmt_sink >= 0 &&
+	    priv->last_fmt_sink < priv->conf->nb_inputs)
+		input = &priv->inputs[priv->last_fmt_sink];
+	if (!input || !input->source_sd)
+		input = mtk_seninf_linked_input(priv);
+	if (!input || !input->source_sd)
+		input = mtk_seninf_input_for_sink_pad(priv, sink_pad);
+
+	if (!input || !input->source_sd) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	priv->stream_input = input;
 
 	ret = pm_runtime_get_sync(priv->dev);
 	if (ret < 0) {
@@ -1834,6 +1999,15 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 
 	if (mtk_seninf_pad_is_source(priv, fmt->pad))
 		return 0;
+
+	/*
+	 * Remember the sink pad libcamera configured.  All sensor media links
+	 * stay enabled all the time (libcamera never toggles them per camera),
+	 * so this format write is the only reliable per-camera signal and
+	 * seninf_s_stream() uses it to pick the input on MT6833, where all
+	 * cameras share mux0 / one CAMSV instance.
+	 */
+	priv->last_fmt_sink = fmt->pad;
 
 	/*
 	 * Propagate the format to the source pads.
@@ -2486,6 +2660,7 @@ static int seninf_probe(struct platform_device *pdev)
 	priv->conf = of_device_get_match_data(dev);
 	priv->mt6833 = of_device_is_compatible(dev->of_node,
 					       "mediatek,mt6833-seninf");
+	priv->last_fmt_sink = -1;
 	dev_info(dev, "step1 conf=%p\n", priv->conf);
 
 	dev_set_drvdata(dev, priv);
@@ -2512,7 +2687,27 @@ static int seninf_probe(struct platform_device *pdev)
 		dev_err(dev, "step3 clk_bulk_get failed %d\n", ret);
 		return ret;
 	}
-	dev_info(dev, "step3 clocks ok\n");
+
+	/*
+	 * The vendor stack clocks SENINF, SENINF1 and SENINF2 separately
+	 * (three TOP_MUX_SENINF* entries in its device tree), while this
+	 * driver descends from the single domain MT8365 driver.  SENINF
+	 * instance 4, which the ultra wide angle camera uses, sits on one
+	 * of the two other domains, so its block has no clock at all
+	 * unless these are enabled -- which matches the observed failure
+	 * mode: the instance window reads back but writes are dropped and
+	 * the CSI PHY slice never comes up.  They are optional so the
+	 * MT8365 device trees keep working.
+	 */
+	priv->seninf1_clk = devm_clk_get_optional(dev, "top_mux_seninf1");
+	if (IS_ERR(priv->seninf1_clk))
+		priv->seninf1_clk = NULL;
+	priv->seninf2_clk = devm_clk_get_optional(dev, "top_mux_seninf2");
+	if (IS_ERR(priv->seninf2_clk))
+		priv->seninf2_clk = NULL;
+	dev_info(dev, "step3 clocks ok (extra domains: %s, %s)\n",
+		 priv->seninf1_clk ? "seninf1" : "-",
+		 priv->seninf2_clk ? "seninf2" : "-");
 
 	for (i = 0; i < priv->conf->nb_muxes; ++i) {
 		struct mtk_seninf_mux *mux = &priv->muxes[i];
@@ -2548,6 +2743,8 @@ static int seninf_pm_suspend(struct device *dev)
 	struct mtk_seninf *priv = dev_get_drvdata(dev);
 
 	dev_dbg(dev, "seninf runtime suspend\n");
+	clk_disable_unprepare(priv->seninf1_clk);
+	clk_disable_unprepare(priv->seninf2_clk);
 	clk_bulk_disable_unprepare(priv->num_clks, priv->clks);
 
 	return 0;
@@ -2564,6 +2761,13 @@ static int seninf_pm_resume(struct device *dev)
 		dev_err(dev, "failed to enable clock:%d\n", ret);
 		return ret;
 	}
+
+	ret = clk_prepare_enable(priv->seninf1_clk);
+	if (ret)
+		dev_err(dev, "failed to enable seninf1 clock:%d\n", ret);
+	ret = clk_prepare_enable(priv->seninf2_clk);
+	if (ret)
+		dev_err(dev, "failed to enable seninf2 clock:%d\n", ret);
 
 	mtk_seninf_csi2_setup_phy(priv);
 
