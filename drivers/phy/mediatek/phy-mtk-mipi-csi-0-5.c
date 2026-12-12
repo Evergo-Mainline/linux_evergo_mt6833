@@ -31,6 +31,18 @@ struct mtk_mipi_cdphy_port {
 	u32 num_lanes;
 	bool mt6833;
 	/*
+	 * Which of the three MT6833 PHYs this node is, from the
+	 * "mediatek,mt6833-phy-port" DT property:
+	 *
+	 *     0 front camera    0x11c80000  mt6833_front_phy_golden
+	 *     1 main camera     0x11c84000  mt6833_main_phy_golden
+	 *     2 ultra wide      0x11c88000  mt6833_uw_phy_golden
+	 *
+	 * -1 keeps the legacy full window replay for the old single
+	 * main camera node at the 64 KiB window base.
+	 */
+	int mt6833_phy_port;
+	/*
 	 * The vendor kernel never programs the MT6833 CSI PHY analog window from
 	 * Linux at all -- its imgsensor driver only maps SENINF_MAP_BASE_ANA and
 	 * then never touches it -- so whatever the bootloader left there is what
@@ -644,6 +656,338 @@ static const struct mtk_phy_reg mt6833_phy_golden[] = {
 	{ 0xb134, 0x00005161 },
 };
 
+/*
+ * Snapshot of the ultra wide angle camera's own PHY while it streamed on
+ * stock MIUI, captured through the vendor /dev/seninf mmap (see
+ * mt6833-port/dump/ana_stock_cam2.bin and CAMERA-ULTRAWIDE.md).
+ *
+ * The three CSI PHYs sit at a 0x4000 stride from the window base:
+ *
+ *     port 0 (front)      0x11c80000   active signature ANA00 = 0x00074713
+ *     port 1 (main)       0x11c84000   "
+ *     port 2 (ultra wide) 0x11c88000   "
+ *
+ * with the active camera's block carrying 0x00074713 while the other two
+ * idle at 0x00074710.  Every previous attempt mapped the ultra wide port at
+ * 0x11c82000, which is not a PHY at all, which is why its ANA00 read zero,
+ * why writes were dropped, and why the receiver never saw a packet.
+ *
+ * Offsets are relative to the port's own base, so the table starts at 0.
+ */
+static const struct mtk_phy_reg mt6833_uw_phy_golden[] = {
+	{ 0x0000, 0x00074713 }, { 0x0004, 0x00420844 },
+	{ 0x0008, 0x44001010 }, { 0x000c, 0x02001010 },
+	{ 0x0010, 0x00001010 }, { 0x0014, 0x00000045 },
+	{ 0x0018, 0x00090909 }, { 0x001c, 0x00090909 },
+	{ 0x0020, 0x203f403f }, { 0x0024, 0x30030000 },
+	{ 0x0040, 0x03330000 }, { 0x0054, 0x00000111 },
+	{ 0x0060, 0x03330000 }, { 0x0070, 0x02210000 },
+	{ 0x0080, 0x01110000 }, { 0x0090, 0x03070000 },
+	{ 0x00a0, 0x09460000 }, { 0x00a4, 0x00002b1a },
+	{ 0x00f0, 0x000200e2 },
+	{ 0x1000, 0x00070713 }, { 0x1004, 0x00420844 },
+	{ 0x1008, 0x44001010 }, { 0x100c, 0x02001010 },
+	{ 0x1014, 0x00000045 }, { 0x1018, 0x00090909 },
+	{ 0x101c, 0x00090909 }, { 0x1020, 0x203f423f },
+	{ 0x1024, 0x30030000 }, { 0x1040, 0x00330000 },
+	{ 0x1054, 0x00000111 }, { 0x1070, 0x00210000 },
+	{ 0x1080, 0x00110000 }, { 0x1090, 0x03030000 },
+	{ 0x10a0, 0x643d0000 }, { 0x10a4, 0x0000a416 },
+	{ 0x10f0, 0x000200e2 },
+	{ 0x2000, 0x00000f01 }, { 0x2004, 0x80403102 },
+	{ 0x2010, 0x10000000 }, { 0x2014, 0x10000000 },
+	{ 0x2020, 0x30201702 }, { 0x2024, 0x30201702 },
+	{ 0x2028, 0x30201702 }, { 0x202c, 0x30201702 },
+	{ 0x2030, 0x00000110 }, { 0x2034, 0x10101010 },
+	{ 0x2040, 0x0000001d }, { 0x2044, 0x0000ffff },
+	{ 0x2048, 0x000000f0 }, { 0x204c, 0x0000ff1d },
+	{ 0x2050, 0x3f000404 }, { 0x2054, 0x00030000 },
+	{ 0x2058, 0x020000e4 }, { 0x2060, 0x00700000 },
+	{ 0x2064, 0x00700000 }, { 0x2068, 0x00700000 },
+	{ 0x206c, 0x00700000 }, { 0x2080, 0x80000000 },
+	{ 0x2088, 0x80000000 }, { 0x20a0, 0x0000ffff },
+	{ 0x20f0, 0x000000f0 }, { 0x20f4, 0xffffffff },
+	{ 0x2110, 0x00005f00 }, { 0x2114, 0x00040387 },
+	{ 0x2118, 0x00000704 }, { 0x2120, 0x00007d00 },
+	{ 0x2124, 0x00040387 }, { 0x2128, 0x00000704 },
+	{ 0x2130, 0x0000af00 }, { 0x2134, 0x00040387 },
+	{ 0x2138, 0x00000704 }, { 0x2140, 0x0000be00 },
+	{ 0x2144, 0x00040387 }, { 0x2148, 0x00000704 },
+	{ 0x2184, 0x00000001 }, { 0x2188, 0x01050701 },
+	{ 0x2190, 0x00000002 }, { 0x2198, 0x0000ffff },
+	{ 0x21a0, 0x00000002 }, { 0x21a8, 0x0000ffff },
+	{ 0x21b0, 0x00000002 }, { 0x21b8, 0x0000ffff },
+	{ 0x21c0, 0x00000002 }, { 0x21c8, 0x0000ffff },
+	{ 0x21f0, 0x000000ff }, { 0x221c, 0xffff0000 },
+	{ 0x2264, 0xffffffff }, { 0x2284, 0x0000ffff },
+	{ 0x228c, 0x00005161 },
+	{ 0x3008, 0x44440012 }, { 0x3010, 0x0e492300 },
+	{ 0x3014, 0x0e492301 }, { 0x3018, 0x12492410 },
+	{ 0x3024, 0x09000000 }, { 0x3034, 0x09000000 },
+	{ 0x3044, 0x09000000 }, { 0x3054, 0x09000000 },
+	{ 0x3080, 0x0003ffff }, { 0x3084, 0x0003ffff },
+	{ 0x3088, 0x0003ffff }, { 0x308c, 0x0003ffff },
+	{ 0x30f0, 0x80000000 }, { 0x3100, 0x10100000 },
+	{ 0x3104, 0xffffffff }, { 0x3130, 0x0f0f0380 },
+	{ 0x3134, 0x00005161 },
+};
+
+/*
+ * Per port snapshots for the front camera (port 0, PHY at 0x11c80000) and
+ * the main camera (port 1, PHY at 0x11c84000), captured on stock Android
+ * while each camera streamed.  Only the active camera's 0x4000 block of the
+ * shared 64 KiB analog window flips its ANA00 to 0x00074713, so every block
+ * holds its own calibration; the front block additionally carries a unique
+ * DT tuning (0x2000 block) which is why the cameras cannot share one table.
+ *
+ * Extracted with: nonzero dwords of ana_stock_front.bin[0x0000..0x3fff]
+ * and ana_stock_cam0.bin[0x4000..0x7fff], offsets rebased to zero.
+ */
+static const struct mtk_phy_reg mt6833_front_phy_golden[] = {
+	{ 0x0000, 0x00074713 },
+	{ 0x0004, 0x00420844 },
+	{ 0x0008, 0x44000f0f },
+	{ 0x000c, 0x02001010 },
+	{ 0x0010, 0x00001010 },
+	{ 0x0014, 0x00000045 },
+	{ 0x0018, 0x00090909 },
+	{ 0x001c, 0x00090909 },
+	{ 0x0020, 0x203f603f },
+	{ 0x0024, 0x30030000 },
+	{ 0x0040, 0x03330000 },
+	{ 0x0054, 0x00000111 },
+	{ 0x0060, 0x03330000 },
+	{ 0x0070, 0x02000000 },
+	{ 0x0080, 0x01110000 },
+	{ 0x0090, 0x03070000 },
+	{ 0x00a0, 0x468a0000 },
+	{ 0x00a4, 0x00006460 },
+	{ 0x00f0, 0x000200e2 },
+	{ 0x1000, 0x00070713 },
+	{ 0x1004, 0x00420844 },
+	{ 0x1008, 0x44001010 },
+	{ 0x100c, 0x02001010 },
+	{ 0x1010, 0x00001010 },
+	{ 0x1014, 0x00000045 },
+	{ 0x1018, 0x00090909 },
+	{ 0x101c, 0x00090909 },
+	{ 0x1020, 0x203f413f },
+	{ 0x1024, 0x30030000 },
+	{ 0x1040, 0x00330000 },
+	{ 0x1054, 0x00000111 },
+	{ 0x1060, 0x00330000 },
+	{ 0x1070, 0x00210000 },
+	{ 0x1080, 0x00110000 },
+	{ 0x1090, 0x03030000 },
+	{ 0x10a0, 0xc54d0000 },
+	{ 0x10a4, 0x0000c584 },
+	{ 0x10f0, 0x000200e2 },
+	{ 0x2000, 0x00000f01 },
+	{ 0x2004, 0x80403102 },
+	{ 0x2010, 0x10000000 },
+	{ 0x2014, 0x10000000 },
+	{ 0x2020, 0x30201702 },
+	{ 0x2024, 0x30201702 },
+	{ 0x2028, 0x30201702 },
+	{ 0x202c, 0x30201702 },
+	{ 0x2030, 0x00000110 },
+	{ 0x2034, 0x10101010 },
+	{ 0x2040, 0x0000001d },
+	{ 0x2044, 0x0000ffff },
+	{ 0x2048, 0x000000f0 },
+	{ 0x204c, 0x0000ff1d },
+	{ 0x2050, 0x3f000404 },
+	{ 0x2054, 0x00030000 },
+	{ 0x2058, 0x020000e4 },
+	{ 0x2060, 0x00700000 },
+	{ 0x2064, 0x00700000 },
+	{ 0x2068, 0x00700000 },
+	{ 0x206c, 0x00700000 },
+	{ 0x2080, 0x80000000 },
+	{ 0x2088, 0x80000000 },
+	{ 0x20a0, 0x00009999 },
+	{ 0x20f0, 0x000000f0 },
+	{ 0x20f4, 0xffffffff },
+	{ 0x2110, 0x00005f00 },
+	{ 0x2114, 0x00040387 },
+	{ 0x2118, 0x00000704 },
+	{ 0x2120, 0x00007d00 },
+	{ 0x2124, 0x00040387 },
+	{ 0x2128, 0x00000704 },
+	{ 0x2130, 0x0000af00 },
+	{ 0x2134, 0x00040387 },
+	{ 0x2138, 0x00000704 },
+	{ 0x2140, 0x0000be00 },
+	{ 0x2144, 0x00040387 },
+	{ 0x2148, 0x00000704 },
+	{ 0x2184, 0x00000001 },
+	{ 0x2188, 0x01050701 },
+	{ 0x2190, 0x00000002 },
+	{ 0x2198, 0x0000ffff },
+	{ 0x21a0, 0x00000002 },
+	{ 0x21a8, 0x0000ffff },
+	{ 0x21ac, 0x000000a4 },
+	{ 0x21b0, 0x00000002 },
+	{ 0x21b8, 0x0000ffff },
+	{ 0x21c0, 0x00000002 },
+	{ 0x21c8, 0x0000ffff },
+	{ 0x21f0, 0x000000ff },
+	{ 0x221c, 0xffff0000 },
+	{ 0x2264, 0xffffffff },
+	{ 0x2284, 0x0000ffff },
+	{ 0x228c, 0x00005161 },
+	{ 0x3008, 0x44440012 },
+	{ 0x3010, 0x0e492300 },
+	{ 0x3014, 0x0e492301 },
+	{ 0x3018, 0x12492410 },
+	{ 0x3024, 0x09000000 },
+	{ 0x3034, 0x09000000 },
+	{ 0x3044, 0x09000000 },
+	{ 0x3054, 0x09000000 },
+	{ 0x3080, 0x0003ffff },
+	{ 0x3084, 0x0003ffff },
+	{ 0x3088, 0x0003ffff },
+	{ 0x308c, 0x0003ffff },
+	{ 0x30f0, 0x80000000 },
+	{ 0x3100, 0x10100000 },
+	{ 0x3104, 0xffffffff },
+	{ 0x3130, 0x0f0f0380 },
+	{ 0x3134, 0x00005161 },
+};
+
+static const struct mtk_phy_reg mt6833_main_phy_golden[] = {
+	{ 0x0000, 0x00074713 },
+	{ 0x0004, 0x00420844 },
+	{ 0x0008, 0x44001010 },
+	{ 0x000c, 0x02001111 },
+	{ 0x0010, 0x00001010 },
+	{ 0x0014, 0x00000045 },
+	{ 0x0018, 0x00090909 },
+	{ 0x001c, 0x00090909 },
+	{ 0x0020, 0x203f613f },
+	{ 0x0024, 0x30030000 },
+	{ 0x0040, 0x03330000 },
+	{ 0x0054, 0x00000111 },
+	{ 0x0060, 0x03330000 },
+	{ 0x0070, 0x02210000 },
+	{ 0x0080, 0x01000000 },
+	{ 0x0090, 0x03070000 },
+	{ 0x00a0, 0x06c50000 },
+	{ 0x00a4, 0x0000538a },
+	{ 0x00f0, 0x000200e2 },
+	{ 0x1000, 0x00070713 },
+	{ 0x1004, 0x00420844 },
+	{ 0x1008, 0x44001111 },
+	{ 0x100c, 0x02001010 },
+	{ 0x1014, 0x00000045 },
+	{ 0x1018, 0x00090909 },
+	{ 0x101c, 0x00090909 },
+	{ 0x1020, 0x203f613f },
+	{ 0x1024, 0x30030000 },
+	{ 0x1040, 0x00330000 },
+	{ 0x1054, 0x00000111 },
+	{ 0x1060, 0x00330000 },
+	{ 0x1070, 0x00210000 },
+	{ 0x1080, 0x00110000 },
+	{ 0x1090, 0x03030000 },
+	{ 0x10a4, 0x0000c141 },
+	{ 0x10f0, 0x000200e2 },
+	{ 0x2000, 0x00000f01 },
+	{ 0x2004, 0x80403102 },
+	{ 0x2010, 0x10000000 },
+	{ 0x2014, 0x10000000 },
+	{ 0x2020, 0x10201702 },
+	{ 0x2024, 0x10201702 },
+	{ 0x2028, 0x10201702 },
+	{ 0x202c, 0x10201702 },
+	{ 0x2030, 0x00000110 },
+	{ 0x2034, 0x10101010 },
+	{ 0x2040, 0x0000001d },
+	{ 0x2044, 0x0000ffff },
+	{ 0x2048, 0x000000f0 },
+	{ 0x204c, 0x0000ff1d },
+	{ 0x2050, 0x3f000404 },
+	{ 0x2054, 0x00030000 },
+	{ 0x2058, 0x020000e4 },
+	{ 0x2060, 0x00700000 },
+	{ 0x2064, 0x00700000 },
+	{ 0x2068, 0x00700000 },
+	{ 0x206c, 0x00700000 },
+	{ 0x2080, 0x80000000 },
+	{ 0x2088, 0x80000000 },
+	{ 0x20a0, 0x0000bbbb },
+	{ 0x20f0, 0x000000f0 },
+	{ 0x20f4, 0xffffffff },
+	{ 0x2110, 0x00005f00 },
+	{ 0x2114, 0x00040387 },
+	{ 0x2118, 0x00000704 },
+	{ 0x2120, 0x00007d00 },
+	{ 0x2124, 0x00040387 },
+	{ 0x2128, 0x00000704 },
+	{ 0x2130, 0x0000af00 },
+	{ 0x2134, 0x00040387 },
+	{ 0x2138, 0x00000704 },
+	{ 0x2140, 0x0000be00 },
+	{ 0x2144, 0x00040387 },
+	{ 0x2148, 0x00000704 },
+	{ 0x2184, 0x00000001 },
+	{ 0x2188, 0x01050701 },
+	{ 0x2190, 0x00000002 },
+	{ 0x2198, 0x0000ffff },
+	{ 0x21a0, 0x00000002 },
+	{ 0x21a8, 0x0000ffff },
+	{ 0x21b0, 0x00000002 },
+	{ 0x21b8, 0x0000ffff },
+	{ 0x21c0, 0x00000002 },
+	{ 0x21c8, 0x0000ffff },
+	{ 0x21f0, 0x000000ff },
+	{ 0x221c, 0xffff0000 },
+	{ 0x2264, 0xffffffff },
+	{ 0x2284, 0x0000ffff },
+	{ 0x228c, 0x00005161 },
+	{ 0x3008, 0x44440012 },
+	{ 0x3010, 0x0e492300 },
+	{ 0x3014, 0x0e492301 },
+	{ 0x3018, 0x12492410 },
+	{ 0x3024, 0x09000000 },
+	{ 0x3034, 0x09000000 },
+	{ 0x3044, 0x09000000 },
+	{ 0x3054, 0x09000000 },
+	{ 0x3080, 0x0003ffff },
+	{ 0x3084, 0x0003ffff },
+	{ 0x3088, 0x0003ffff },
+	{ 0x308c, 0x0003ffff },
+	{ 0x30f0, 0x80000000 },
+	{ 0x3100, 0x10100000 },
+	{ 0x3104, 0xffffffff },
+	{ 0x3130, 0x0f0f0380 },
+	{ 0x3134, 0x00005161 },
+};
+
+/* Pick the per port golden table for a MT6833 CSI PHY. */
+static void mt6833_phy_port_table(int port,
+				  const struct mtk_phy_reg **table,
+				  unsigned int *count)
+{
+	switch (port) {
+	case 0:
+		*table = mt6833_front_phy_golden;
+		*count = ARRAY_SIZE(mt6833_front_phy_golden);
+		break;
+	case 1:
+		*table = mt6833_main_phy_golden;
+		*count = ARRAY_SIZE(mt6833_main_phy_golden);
+		break;
+	case 2:
+		*table = mt6833_uw_phy_golden;
+		*count = ARRAY_SIZE(mt6833_uw_phy_golden);
+		break;
+	default:
+		*table = mt6833_phy_golden;
+		*count = ARRAY_SIZE(mt6833_phy_golden);
+		break;
+	}
+}
 
 static void mtk_mipi_phy_power_on_base(struct mtk_mipi_cdphy_port *port,
 				       void __iomem *base)
@@ -749,9 +1093,14 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	if (!port->mt6833)
 		return 0;
 
-	for (i = 0; i < ARRAY_SIZE(mt6833_phy_golden); i++)
-		writel(mt6833_phy_golden[i].val,
-		       port->base + mt6833_phy_golden[i].off);
+	{
+		const struct mtk_phy_reg *table;
+		unsigned int count;
+
+		mt6833_phy_port_table(port->mt6833_phy_port, &table, &count);
+		for (i = 0; i < count; i++)
+			writel(table[i].val, port->base + table[i].off);
+	}
 
 	if (!mtk_phy_ana_golden_only())
 		dev_info(port->dev, "ana golden done: A00=%08x B00=%08x\n",
@@ -769,13 +1118,15 @@ void mtk_csi_phy_mt6833_apply_vendor(struct phy *phy)
 {
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
-	unsigned int i;
+	const struct mtk_phy_reg *table;
+	unsigned int i, count;
 
 	if (!mtk_phy_do_ana_init(port))
 		return;
 
-	for (i = 0; i < ARRAY_SIZE(mt6833_phy_golden); i++)
-		writel(mt6833_phy_golden[i].val, base + mt6833_phy_golden[i].off);
+	mt6833_phy_port_table(port->mt6833_phy_port, &table, &count);
+	for (i = 0; i < count; i++)
+		writel(table[i].val, base + table[i].off);
 }
 EXPORT_SYMBOL_GPL(mtk_csi_phy_mt6833_apply_vendor);
 
@@ -864,6 +1215,19 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 	port->dev = dev;
 	port->mt6833 = of_device_is_compatible(dev->of_node,
 					       "mediatek,mt6833-csi-rx");
+	/*
+	 * "mediatek,mt6833-phy-port" selects the per port golden table.
+	 * Keep reading "mediatek,uw-phy" for old device trees: the ultra
+	 * wide node used that boolean before the three way property
+	 * existed.  The legacy default is -1 (full window replay).
+	 */
+	port->mt6833_phy_port = -1;
+	if (device_property_read_bool(dev, "mediatek,uw-phy"))
+		port->mt6833_phy_port = 2;
+	device_property_read_u32(dev, "mediatek,mt6833-phy-port",
+				 &port->mt6833_phy_port);
+	if (port->mt6833_phy_port < 0 || port->mt6833_phy_port > 2)
+		port->mt6833_phy_port = -1;
 	port->skip_ana = device_property_read_bool(dev, "mediatek,no-ana-init");
 
 	/*
