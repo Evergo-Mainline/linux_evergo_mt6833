@@ -1008,15 +1008,6 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 						       struct mtk_cam_dev_buffer,
 						       list);
 			if (buf) {
-				if (cam_dev->buf_seq <= 1) {
-					const u16 *p = vb2_plane_vaddr(&buf->v4l2_buf.vb2_buf, 0);
-
-					if (p)
-						dev_info(cam_dev->dev,
-							 "sample probe: %04x %04x %04x %04x | %04x %04x %04x %04x\n",
-							 p[0], p[1], p[2], p[3],
-							 p[4], p[5], p[6], p[7]);
-				}
 				buf->v4l2_buf.sequence = cam_dev->buf_seq++;
 				buf->v4l2_buf.vb2_buf.timestamp = ktime_get_ns();
 				vb2_buffer_done(&buf->v4l2_buf.vb2_buf,
