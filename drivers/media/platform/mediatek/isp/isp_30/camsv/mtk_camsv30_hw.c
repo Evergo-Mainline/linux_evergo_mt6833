@@ -21,6 +21,7 @@
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
 #include <linux/dma-mapping.h>
+#include <media/videobuf2-core.h>
 #include <media/videobuf2-dma-sg.h>
 
 #define MTK_CAMSV30_AUTOSUSPEND_DELAY_MS 100
@@ -845,6 +846,38 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 	unsigned long flags = 0;
 	unsigned int irq_status;
 
+        /*
+         * After stream-off the engine still drains the tail of the frame
+         * that was in flight, but the buffers (and the dummy) are being
+         * torn down.  Refuse to touch the tracking lists once streaming
+         * is off: otherwise the tail interrupt re-programs the freed
+         * dummy IOVA and the DMA scribbles freed memory.
+         *
+         * But DO acknowledge the latch.  Without the write-back the status
+         * register stays set, the IRQ line stays asserted and this handler
+         * re-enters forever -- the storm freezes the whole machine with no
+         * panic and no trace (seen on b674: desktop and SSH dead after the
+         * first front-camera stream close).  Clearing the latch is enough;
+         * do NOT mask INT_EN here, because this guard also catches the
+         * spurious latch raised between VF enable and stream-on, and a mask
+         * there leaves the whole stream without interrupts (seen on b675).
+         */
+        if (!READ_ONCE(cam_dev->streaming)) {
+                static unsigned int tail_n;
+
+                irq_status = mtk_camsv30_read(cam_dev, CAMSV_INT_STATUS);
+                if (irq_status)
+                        mtk_camsv30_write(cam_dev, CAMSV_INT_STATUS,
+                                          irq_status);
+                if (tail_n < 4) {
+                        tail_n++;
+                        dev_info(cam_dev->dev,
+                                 "tail irq outside streaming: st=%08x (n=%u)\n",
+                                 irq_status, tail_n);
+                }
+                return IRQ_HANDLED;
+        }
+
 	spin_lock_irqsave(&cam_dev->irqlock, flags);
 
 	irq_status = mtk_camsv30_read(cam_dev, CAMSV_INT_STATUS);
@@ -975,7 +1008,16 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 						       struct mtk_cam_dev_buffer,
 						       list);
 			if (buf) {
-				buf->v4l2_buf.sequence = cam_dev->sequence;
+				if (cam_dev->buf_seq <= 1) {
+					const u16 *p = vb2_plane_vaddr(&buf->v4l2_buf.vb2_buf, 0);
+
+					if (p)
+						dev_info(cam_dev->dev,
+							 "sample probe: %04x %04x %04x %04x | %04x %04x %04x %04x\n",
+							 p[0], p[1], p[2], p[3],
+							 p[4], p[5], p[6], p[7]);
+				}
+				buf->v4l2_buf.sequence = cam_dev->buf_seq++;
 				buf->v4l2_buf.vb2_buf.timestamp = ktime_get_ns();
 				vb2_buffer_done(&buf->v4l2_buf.vb2_buf,
 						VB2_BUF_STATE_DONE);

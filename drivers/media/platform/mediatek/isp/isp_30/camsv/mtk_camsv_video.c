@@ -7,6 +7,7 @@
  */
 
 #include <linux/version.h>
+#include <linux/sizes.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -164,11 +165,36 @@ static void calc_bpl_size_pix_mp(const struct mtk_cam_format_info *fmtinfo,
         unsigned int bpl;
         unsigned int i;
 
-        bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 2);
+        /*
+         * The engine writes every line in 16-byte bursts, so a line that is
+         * not a multiple of 16 bytes gets written slightly long.  The vendor
+         * stack knew this: its PDAF window is XSIZE 639 / STRIDE 0x08070280
+         * for a negotiated 636 bytes per line, i.e. the window is rounded up
+         * to the next 16-byte boundary.  On the raw-10 path nothing rounded
+         * the window, so e.g. the 3280-wide ultra wide stream (4100 bytes
+         * per line) was written 12 bytes per line past its stride, overran
+         * the vb2 buffer, and scribbled pixel data into whatever pages
+         * followed the allocation -- after ~15 minutes of streaming that
+         * corrupted swap structures and page tables ("Bad swap offset
+         * entry", Oops in __handle_mm_fault under environ_read()).
+         *
+         * Round the stride up to 16 bytes in both the format advertised to
+         * userspace and the allocation: the DMA then writes exactly
+         * bytesperline * height, the buffer holds exactly that, and the
+         * extra 0..14 bytes per line are padding libcamera's debayer skips
+         * via the reported bytesperline.
+         */
+        bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 16);
 
 	for (i = 0; i < pix_mp->num_planes; ++i) {
 		pix_mp->plane_fmt[i].bytesperline = bpl;
-		pix_mp->plane_fmt[i].sizeimage = bpl * pix_mp->height;
+		/*
+		 * One page of tail slack per buffer: the engine's 16-byte burst
+		 * drain can run a few bytes past the end of the frame, and the
+		 * slack keeps those writes inside the allocation instead of the
+		 * next slab object.
+		 */
+		pix_mp->plane_fmt[i].sizeimage = bpl * pix_mp->height + SZ_4K;
 	}
 }
 
@@ -421,6 +447,7 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 	cam->stream_count++;
 
 	cam->sequence = (unsigned int)-1;
+	cam->buf_seq = 0;
 
 	/* Stream on the sub-device */
 	ret = v4l2_subdev_call(&cam->subdev, video, s_stream, 1);

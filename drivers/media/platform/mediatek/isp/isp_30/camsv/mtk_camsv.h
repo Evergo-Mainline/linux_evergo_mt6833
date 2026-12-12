@@ -161,6 +161,13 @@ struct mtk_cam_dev {
 	unsigned int streaming;
 	unsigned int stream_count;
 	unsigned int sequence;
+	/*
+	 * Per-stream sequence number of buffers delivered to userspace.
+	 * cam_dev->sequence counts every completed frame including the ones
+	 * written into the dummy buffer while no vb2 buffer is queued yet;
+	 * libcamera expects the first real buffer to carry sequence 0.
+	 */
+	unsigned int buf_seq;
 
 	struct mutex op_lock;
 	spinlock_t irqlock;
