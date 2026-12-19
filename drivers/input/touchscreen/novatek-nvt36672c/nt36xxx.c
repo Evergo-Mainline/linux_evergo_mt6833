@@ -2405,14 +2405,31 @@ static int32_t nvt_ts_resume(struct device *dev)
 	NVT_LOG("start\n");
 
 	/* evergo: suspend puts the controller into deep sleep (host command
-	 * 0x11) and nothing ever wakes it up again, so the old code here --
-	 * nvt_update_firmware() -- just timed out on a dead SPI bus, logged
-	 * "download firmware failed", and left the controller deaf: touch
-	 * stayed dead until the next reboot (screen off/on was enough to
-	 * trigger it).  Pulse TP_RST instead: the chip reboots from its own
-	 * flash straight into the application firmware, the same trick
-	 * Boot_Update_Firmware() uses after a download. */
+	 * 0x11) and leaves its SPI slave in a state where the old code here
+	 * -- nvt_update_firmware() without a reset -- just timed out and left
+	 * the controller deaf.  Pulse TP_RST to wake the SPI interface, then
+	 * reload the firmware: a bare reset gets SPI and the registers back
+	 * (reset_state reads RESET_STATE_NORMAL_RUN) but touch scanning and
+	 * interrupt generation stay stopped, so the panel is still dead to
+	 * touch until the next reboot.  Re-downloading the firmware leaves the
+	 * chip at RESET_STATE_INIT; pulse TP_RST once more to boot the freshly
+	 * written application firmware from flash, then wait for
+	 * RESET_STATE_REK exactly like Boot_Update_Firmware() does at probe. */
 	nvt_reset_pulse();
+
+#if BOOT_UPDATE_FIRMWARE
+	if (nvt_update_firmware(BOOT_UPDATE_FIRMWARE_NAME)) {
+		NVT_ERR("firmware update failed during resume\n");
+	} else {
+		nvt_reset_pulse();
+		if (nvt_check_fw_reset_state(RESET_STATE_REK)) {
+			NVT_ERR("controller not at REK, pulsing reset again\n");
+			nvt_reset_pulse();
+			if (nvt_check_fw_reset_state(RESET_STATE_REK))
+				NVT_ERR("controller did NOT reach RESET_STATE_REK: firmware not running\n");
+		}
+	}
+#endif
 
 #if !WAKEUP_GESTURE
 	nvt_irq_enable(true);
