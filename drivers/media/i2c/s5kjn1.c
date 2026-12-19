@@ -61,10 +61,20 @@ static const s64 s5kjn1_link_freq_menu[] = {
 	S5KJN1_LINK_FREQ_700MHZ,
 };
 
-/* List of supported formats to cover horizontal and vertical flip controls */
+/*
+ * List of supported formats to cover horizontal and vertical flip controls.
+ *
+ * The index is (vflip ? 2 : 0) | (hflip ? 1 : 0), so entry 0 is the unflipped
+ * phase and the other three follow from mirroring it:
+ *
+ *   0 GRBG -> hflip gives RGGB, vflip gives BGGR, both give GRBG again
+ *
+ * GRBG, not GBRG: with GBRG declared the red and blue channels came out
+ * swapped -- an orange object showed up blue in GNOME Snapshot's preview.
+ */
 static const u32 s5kjn1_mbus_formats[] = {
-	MEDIA_BUS_FMT_SGRBG10_1X10,	MEDIA_BUS_FMT_SRGGB10_1X10,
-	MEDIA_BUS_FMT_SBGGR10_1X10,	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SGRBG8_1X8,	MEDIA_BUS_FMT_SRGGB8_1X8,
+	MEDIA_BUS_FMT_SBGGR8_1X8,	MEDIA_BUS_FMT_SGRBG8_1X8,
 };
 
 struct s5kjn1_reg_list {
@@ -95,6 +105,15 @@ struct s5kjn1 {
 	struct device *dev;
 	struct regmap *regmap;
 	struct clk *mclk;
+	/*
+	 * evergo: on MT6833 the CMMCLK pad only produces a clock once the
+	 * CAMSYS gates downstream of the top-level mux are open.  The vendor
+	 * stack always enabled both before touching MCLK; without them the
+	 * pad stays silent and the sensor NACKs its chip id read even though
+	 * clk_get_rate() happily reports 24 MHz.
+	 */
+	struct clk *cam_camtg;
+	struct clk *cam_seninf;
 	struct gpio_desc *reset_gpio;
 	struct regulator *afvdd;	/* Autofocus actuator power */
 	struct regulator *vdda;		/* Analog power */
@@ -106,6 +125,7 @@ struct s5kjn1 {
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *rotation;
 	struct v4l2_ctrl *pixel_rate;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
@@ -2030,6 +2050,19 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
 	},
 };
 
+/*
+ * Number of modes advertised to userspace.
+ *
+ * Only 4080x3072 is exposed.  The 8160x6144 entry is the sensor's
+ * full-resolution remosaic mode: it is larger than CAMSV's maximum window
+ * (IMG_MAX_WIDTH/HEIGHT = 5376x4032) and libcamera picks the largest
+ * advertised size for a processed stream, so it chose that mode and the
+ * capture node then clamped it -- "Unable to configure capture in
+ * 8160x6144-GBRG (got 5376x4032-GBRG)".  That mode has never been validated
+ * on this capture path, so it is kept in the table but not advertised.
+ */
+#define S5KJN1_NUM_MODES	1
+
 static int s5kjn1_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct s5kjn1 *s5kjn1 = container_of(ctrl->handler, struct s5kjn1,
@@ -2105,7 +2138,7 @@ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
 	struct v4l2_fwnode_device_properties props;
 	int ret;
 
-	v4l2_ctrl_handler_init(ctrl_hdlr, 9);
+	v4l2_ctrl_handler_init(ctrl_hdlr, 10);
 
 	s5kjn1->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &s5kjn1_ctrl_ops,
 					V4L2_CID_LINK_FREQ,
@@ -2113,6 +2146,23 @@ static int s5kjn1_init_controls(struct s5kjn1 *s5kjn1)
 					0, s5kjn1_link_freq_menu);
 	if (s5kjn1->link_freq)
 		s5kjn1->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	/*
+	 * Mounting rotation.  With the phone held upright the preview came out
+	 * rotated 90 degrees counter-clockwise, so the module sits rotated
+	 * relative to the device's natural orientation.
+	 *
+	 * libcamera's CameraSensor looks this control up by id and takes its
+	 * *default* value, then turns it into properties::Rotation and the
+	 * mounting orientation used by computeTransform().  Without the control
+	 * it logs "Rotation control not available, default to 0 degrees" and
+	 * every application draws the stream sideways.
+	 */
+	s5kjn1->rotation = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+					     V4L2_CID_CAMERA_SENSOR_ROTATION,
+					     0, 270, 90, 90);
+	if (s5kjn1->rotation)
+		s5kjn1->rotation->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	pixel_rate = s5kjn1_freq_to_pixel_rate(s5kjn1_link_freq_menu[0]);
 	s5kjn1->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &s5kjn1_ctrl_ops,
@@ -2226,14 +2276,24 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
 		goto error;
 
 	{
-		u64 mode = 0, chip = 0;
+		u64 mode = 0, chip = 0, lanes = 0, lane_en = 0, pll0 = 0, pll3 = 0;
 		int r2 = 0;
 
 		cci_read(s5kjn1->regmap, S5KJN1_REG_CTRL_MODE, &mode, &r2);
 		cci_read(s5kjn1->regmap, CCI_REG16(0x0000), &chip, &r2);
+		/*
+		 * evergo: these are the registers that decide whether the sensor
+		 * drives MIPI at all.  The mode table writes them, so reading them
+		 * back tells us whether that table really landed -- until now only
+		 * the table contents could be compared, not the result.
+		 */
+		cci_read(s5kjn1->regmap, CCI_REG16(0x0114), &lanes, &r2);
+		cci_read(s5kjn1->regmap, CCI_REG16(0x0110), &lane_en, &r2);
+		cci_read(s5kjn1->regmap, CCI_REG16(0x0300), &pll0, &r2);
+		cci_read(s5kjn1->regmap, CCI_REG16(0x0306), &pll3, &r2);
 		dev_info(s5kjn1->dev,
-			 "streaming on: ctrl_mode=%04x chip=%04x read_ret=%d\n",
-			 mode, chip, r2);
+			 "streaming on: ctrl_mode=%04x chip=%04x lanes=%04x lane_en=%04x pll300=%04x pll306=%04x ret=%d\n",
+			 mode, chip, lanes, lane_en, pll0, pll3, r2);
 	}
 
 	return 0;
@@ -2325,7 +2385,7 @@ static int s5kjn1_set_pad_format(struct v4l2_subdev *sd,
 	const struct s5kjn1_mode *mode;
 
 	mode = v4l2_find_nearest_size(s5kjn1_supported_modes,
-				      ARRAY_SIZE(s5kjn1_supported_modes),
+				      S5KJN1_NUM_MODES,
 				      width, height,
 				      fmt->format.width, fmt->format.height);
 
@@ -2382,7 +2442,7 @@ static int s5kjn1_enum_frame_size(struct v4l2_subdev *sd,
 {
 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
 
-	if (fse->index >= ARRAY_SIZE(s5kjn1_supported_modes))
+	if (fse->index >= S5KJN1_NUM_MODES)
 		return -EINVAL;
 
 	if (fse->code != s5kjn1_get_format_code(s5kjn1))
@@ -2537,12 +2597,39 @@ static int s5kjn1_power_on(struct device *dev)
 	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
 	int ret;
 
+	/*
+	 * evergo: bring MCLK up before any rail, the way the vendor power
+	 * sequence does.  The upstream order enables the rails first and the
+	 * clock last, and this module never answers on I2C that way.
+	 */
+	ret = clk_prepare_enable(s5kjn1->mclk);
+	if (ret)
+		return ret;
+
+	clk_prepare_enable(s5kjn1->cam_camtg);
+	clk_prepare_enable(s5kjn1->cam_seninf);
+
+	usleep_range(3 * USEC_PER_MSEC, 4 * USEC_PER_MSEC);
+
+	/*
+	 * I/O (1.8 V) first, then the core (1.2 V) and the analog rail
+	 * (2.8 V) -- the order the vendor power sequence uses.  Bringing the
+	 * 1.2 V core up while the 1.8 V pads are still dead leaves the CCI
+	 * slave shut: the chip NACKs every transfer even though all three
+	 * rails end up at the right voltage.
+	 */
+	if (s5kjn1->vddio) {
+		ret = regulator_enable(s5kjn1->vddio);
+		if (ret)
+			goto disable_mclk;
+
+		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+	}
+
 	if (s5kjn1->vddd) {
 		ret = regulator_enable(s5kjn1->vddd);
 		if (ret)
-			return ret;
-
-		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+			goto disable_vddio;
 	}
 
 	if (s5kjn1->vdda) {
@@ -2551,34 +2638,30 @@ static int s5kjn1_power_on(struct device *dev)
 			goto disable_vddd;
 	}
 
-	if (s5kjn1->vddio) {
-		ret = regulator_enable(s5kjn1->vddio);
+	if (s5kjn1->afvdd) {
+		ret = regulator_enable(s5kjn1->afvdd);
 		if (ret)
 			goto disable_vdda;
 	}
 
-	if (s5kjn1->afvdd) {
-		ret = regulator_enable(s5kjn1->afvdd);
-		if (ret)
-			goto disable_vddio;
-	}
-
-	ret = clk_prepare_enable(s5kjn1->mclk);
-	if (ret)
-		goto disable_regulators;
-
+	/* MCLK is already running, enabled at the top of this function. */
 	gpiod_set_value_cansleep(s5kjn1->reset_gpio, 0);
 	usleep_range(10 * USEC_PER_MSEC, 15 * USEC_PER_MSEC);
 
+	/*
+	 * evergo bring-up: the sensor NACKs its chip id read without this
+	 * breadcrumb, so print what each rail actually reached and whether the
+	 * MCLK is really running.  Drop once the V4L2 path is known good.
+	 */
+	dev_info(dev, "power_on: vddd %d uV, vdda %d uV, vddio %d uV, mclk %lu Hz, reset %d\n",
+		 s5kjn1->vddd ? regulator_get_voltage(s5kjn1->vddd) : -1,
+		 s5kjn1->vdda ? regulator_get_voltage(s5kjn1->vdda) : -1,
+		 s5kjn1->vddio ? regulator_get_voltage(s5kjn1->vddio) : -1,
+		 clk_get_rate(s5kjn1->mclk),
+		 s5kjn1->reset_gpio ?
+			gpiod_get_value_cansleep(s5kjn1->reset_gpio) : -1);
+
 	return 0;
-
-disable_regulators:
-	if (s5kjn1->afvdd)
-		regulator_disable(s5kjn1->afvdd);
-
-disable_vddio:
-	if (s5kjn1->vddio)
-		regulator_disable(s5kjn1->vddio);
 
 disable_vdda:
 	if (s5kjn1->vdda)
@@ -2590,6 +2673,15 @@ disable_vddd:
 		regulator_disable(s5kjn1->vddd);
 	}
 
+disable_vddio:
+	if (s5kjn1->vddio)
+		regulator_disable(s5kjn1->vddio);
+
+disable_mclk:
+	clk_disable_unprepare(s5kjn1->cam_seninf);
+	clk_disable_unprepare(s5kjn1->cam_camtg);
+	clk_disable_unprepare(s5kjn1->mclk);
+
 	return ret;
 }
 
@@ -2600,6 +2692,8 @@ static int s5kjn1_power_off(struct device *dev)
 
 	gpiod_set_value_cansleep(s5kjn1->reset_gpio, 1);
 
+	clk_disable_unprepare(s5kjn1->cam_seninf);
+	clk_disable_unprepare(s5kjn1->cam_camtg);
 	clk_disable_unprepare(s5kjn1->mclk);
 
 	if (s5kjn1->afvdd)
@@ -2647,6 +2741,17 @@ static int s5kjn1_probe(struct i2c_client *client)
 		return dev_err_probe(s5kjn1->dev, -EINVAL,
 				     "MCLK clock frequency %lu is not supported\n",
 				     freq);
+
+	/* CAMSYS gates feeding the CMMCLK pad; absent on other boards. */
+	s5kjn1->cam_camtg = devm_clk_get_optional(s5kjn1->dev, "camsys_camtg");
+	if (IS_ERR(s5kjn1->cam_camtg))
+		return dev_err_probe(s5kjn1->dev, PTR_ERR(s5kjn1->cam_camtg),
+				     "failed to get CAMSYS CAMTG clock\n");
+
+	s5kjn1->cam_seninf = devm_clk_get_optional(s5kjn1->dev, "camsys_seninf");
+	if (IS_ERR(s5kjn1->cam_seninf))
+		return dev_err_probe(s5kjn1->dev, PTR_ERR(s5kjn1->cam_seninf),
+				     "failed to get CAMSYS SENINF clock\n");
 
 	ret = s5kjn1_check_hwcfg(s5kjn1);
 	if (ret)
