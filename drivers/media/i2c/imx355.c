@@ -8,6 +8,7 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -156,9 +157,59 @@ struct imx355_hwcfg {
 	unsigned int num_lanes;
 };
 
+/*
+ * evergo bring-up: the board routes CSI lanes through a MIPI switch whose SEL
+ * line is a single GPIO (GPIO43).  The vendor stack drives it through pinctrl
+ * states and its platform power sequence picks level 0 for the ultra wide
+ * module (IMGSENSOR_SENSOR_IDX_MAIN2) and level 1 for the front camera.  Which
+ * level this board really needs is not documented, so expose it as a writable
+ * module parameter and flip it at run time instead of one boot per attempt.
+ */
+static struct pinctrl *imx355_switch_pinctrl;
+static struct pinctrl_state *imx355_switch_state[2];
+static int imx355_switch_sel = -1;
+
+static int imx355_set_switch_sel(const char *val,
+				 const struct kernel_param *kp)
+{
+	int sel, ret;
+
+	ret = kstrtoint(val, 0, &sel);
+	if (ret)
+		return ret;
+	if (sel < 0 || sel > 1)
+		return -EINVAL;
+
+	if (!imx355_switch_pinctrl || !imx355_switch_state[sel])
+		return -ENODEV;
+
+	ret = pinctrl_select_state(imx355_switch_pinctrl,
+				   imx355_switch_state[sel]);
+	imx355_switch_sel = sel;
+	pr_info("imx355: mipi switch sel -> %d, ret %d\n", sel, ret);
+	return ret;
+}
+
+static const struct kernel_param_ops imx355_switch_sel_ops = {
+	.set = imx355_set_switch_sel,
+	.get = param_get_int,
+};
+
+module_param_cb(mipi_sel, &imx355_switch_sel_ops, &imx355_switch_sel, 0644);
+MODULE_PARM_DESC(mipi_sel, "Board MIPI lane switch SEL level (0 or 1)");
+
 struct imx355 {
 	struct device *dev;
 	struct clk *clk;
+	/*
+	 * evergo: the MCLK pad (CMMCLK2) sits behind the CAMSYS gates
+	 * CLK_CAM_M_CAMTG / CLK_CAM_M_SENINF, which are separate clocks in the
+	 * device tree and must be enabled explicitly -- the top level camtg3
+	 * mux on its own leaves the pad dead.  The S5KJN1 driver on this board
+	 * does the same thing; see s5kjn1_power_on().
+	 */
+	struct clk *cam_camtg;
+	struct clk *cam_seninf;
 	struct regmap *regmap;
 
 	struct v4l2_subdev sd;
@@ -167,6 +218,7 @@ struct imx355 {
 	struct v4l2_ctrl_handler ctrl_handler;
 	/* V4L2 Controls */
 	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *rotation;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
@@ -180,10 +232,22 @@ struct imx355 {
 	struct regulator_bulk_data *supplies;
 };
 
+/*
+ * Rail order matters.  The vendor power sequence for the imx355ofilm module
+ * (imgsensor_pwr_seq.c, SENSOR_DRVNAME_IMX355OFILM_MIPI_RAW) is
+ *
+ *     RST low -> DOVDD 1.8 V -> DVDD 1.2 V -> AVDD 2.8 V -> MCLK -> RST high
+ *
+ * i.e. I/O first, analog last, the opposite of the upstream order.  The same
+ * trap already bit the S5KJN1 driver on this board (see s5kjn1_power_on());
+ * there it killed the CCI slave, here the sensor does answer I2C, but the
+ * MIPI/PLL block can still come up wedged, which matches a sensor that reports
+ * itself as streaming and yet never puts a packet on the lane.
+ */
 static const struct regulator_bulk_data imx355_supplies[] = {
-	{ .supply = "avdd" },
-	{ .supply = "dvdd" },
 	{ .supply = "dovdd" },
+	{ .supply = "dvdd" },
+	{ .supply = "avdd" },
 };
 
 static const struct cci_reg_sequence imx355_global_regs[] = {
@@ -576,11 +640,25 @@ static u32 imx355_get_format_code(struct imx355 *imx355)
 	/*
 	 * Only one bayer order is supported.
 	 * It depends on the flip settings.
+	 *
+	 * 8-bit codes on purpose: the CAMSV engine delivers the 10-bit MIPI
+	 * stream as RAW10 << 6 through its 10-bit path, which the libcamera
+	 * soft-ISP statistics (swstats_cpu, yHistogram[64]) reject with an
+	 * out-of-range assertion.  The 8-bit path is what main/front already
+	 * stream through, and it feeds the soft ISP correctly.
+	 *
+	 * The vendor init sequence programs ORIENTATION (0x0101) to 0x03
+	 * (HFLIP|VFLIP) and describes the resulting output as RAW_B (BGGR).
+	 * This driver leaves both flips disabled by default, so the sensor
+	 * outputs the 180-degree-rotated pattern, RGGB.  Declaring BGGR made
+	 * red and blue come out swapped (orange objects turned blue), so the
+	 * unflipped phase is RGGB and the flip variants follow from mirroring
+	 * it: hflip gives GRBG, vflip gives GBRG, both give BGGR.
 	 */
 	u32 code;
 	static const u32 codes[2][2] = {
-		{ MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10, },
-		{ MEDIA_BUS_FMT_SGBRG10_1X10, MEDIA_BUS_FMT_SBGGR10_1X10, },
+		{ MEDIA_BUS_FMT_SRGGB8_1X8, MEDIA_BUS_FMT_SGRBG8_1X8, },
+		{ MEDIA_BUS_FMT_SGBRG8_1X8, MEDIA_BUS_FMT_SBGGR8_1X8, },
 	};
 
 	code = codes[imx355->vflip->val][imx355->hflip->val];
@@ -792,7 +870,7 @@ static int imx355_entity_init_state(struct v4l2_subdev *subdev,
 	struct v4l2_subdev_format fmt = { };
 
 	fmt.which = sd_state ? V4L2_SUBDEV_FORMAT_TRY : V4L2_SUBDEV_FORMAT_ACTIVE;
-	fmt.format.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	fmt.format.code = MEDIA_BUS_FMT_SRGGB8_1X8;
 	fmt.format.width = supported_modes[0].width;
 	fmt.format.height = supported_modes[0].height;
 
@@ -879,6 +957,30 @@ static int imx355_start_streaming(struct imx355 *imx355)
 	cci_write(imx355->regmap, IMX355_REG_MODE_SELECT, IMX355_MODE_STREAMING,
 		  &ret);
 
+	/*
+	 * evergo bring-up probe: after MODE_SELECT the sensor must answer with
+	 * 0x01 and the PLL / frame length registers must hold what we wrote.
+	 * Without this the only symptom of a dead MCLK is silence.
+	 */
+	if (!ret) {
+		u64 sel = 0, fll = 0, llp = 0, lane = 0;
+		u64 inck = 0, ivt = 0, sysdiv = 0, mul = 0, bitrate = 0;
+
+		msleep(20);
+		cci_read(imx355->regmap, IMX355_REG_MODE_SELECT, &sel, &ret);
+		cci_read(imx355->regmap, CCI_REG16(0x0340), &fll, &ret);
+		cci_read(imx355->regmap, IMX355_REG_LLP, &llp, &ret);
+		cci_read(imx355->regmap, IMX355_REG_LANE_SEL, &lane, &ret);
+		cci_read(imx355->regmap, CCI_REG16(0x0136), &inck, &ret);
+		cci_read(imx355->regmap, IMX355_REG_PLL_IVT_PCK_DIV, &ivt, &ret);
+		cci_read(imx355->regmap, IMX355_REG_PLL_IVT_SYSCK_DIV, &sysdiv, &ret);
+		cci_read(imx355->regmap, IMX355_REG_PLL_OP_MUL, &mul, &ret);
+		cci_read(imx355->regmap, IMX355_REG_REQ_LINK_BIT_RATE, &bitrate, &ret);
+		dev_info(imx355->dev,
+			 "start_streaming: sel=%llu fll=%llu llp=%llu lanes=%llu inck=%#llx ivtpck=%llu sysdiv=%llu mul=%llu bitrate=%llu ret=%d\n",
+			 sel, fll, llp, lane, inck, ivt, sysdiv, mul, bitrate, ret);
+	}
+
 	return ret;
 }
 
@@ -914,9 +1016,18 @@ static int imx355_set_stream(struct v4l2_subdev *sd, int enable)
 		pm_runtime_put_autosuspend(imx355->dev);
 	}
 
-	/* vflip and hflip cannot change during streaming */
-	__v4l2_ctrl_grab(imx355->vflip, enable);
-	__v4l2_ctrl_grab(imx355->hflip, enable);
+	/*
+	 * Do not grab the flip controls while streaming.  Grabbing makes the
+	 * whole VIDIOC_S_EXT_CTRLS call fail with -EBUSY, and libcamera's
+	 * CameraSensor writes HFLIP/VFLIP (both 0) on every format negotiation
+	 * -- including while a CameraManager enumerates cameras.  If another
+	 * process (e.g. pipewire vs. wireplumber, or a stale stream after
+	 * pipewire crashed) is still streaming this sensor, that makes the
+	 * enumerating process drop the IMX355 entirely ("No valid
+	 * configuration found" / "unknown camera id") and the UW camera stays
+	 * black until the stream is gone.  Writing the flip register with the
+	 * same value while streaming is harmless.
+	 */
 
 	v4l2_subdev_unlock_state(state);
 
@@ -988,6 +1099,8 @@ static int imx355_power_off(struct device *dev)
 	gpiod_set_value_cansleep(imx355->reset_gpio, 1);
 
 	regulator_bulk_disable(ARRAY_SIZE(imx355_supplies), imx355->supplies);
+	clk_disable_unprepare(imx355->cam_seninf);
+	clk_disable_unprepare(imx355->cam_camtg);
 	clk_disable_unprepare(imx355->clk);
 
 	return 0;
@@ -999,26 +1112,69 @@ static int imx355_power_on(struct device *dev)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx355 *imx355 = to_imx355(sd);
 	int ret;
+	unsigned int i;
+
+	/*
+	 * Vendor order, straight out of imgsensor_pwr_seq.c
+	 * (SENSOR_DRVNAME_IMX355OFILM_MIPI_RAW):
+	 *
+	 *     RST low -> DOVDD 1.8 V -> DVDD 1.2 V -> AVDD 2.8 V -> MCLK -> RST high
+	 *
+	 * Upstream instead enables MCLK first and then the rails in the opposite
+	 * order (avdd, dvdd, dovdd).  The same trap already bit the S5KJN1
+	 * driver on this board -- there it kept the CCI slave shut; here I2C
+	 * works, but the MIPI/PLL block can still come up wedged, which is what
+	 * a sensor that reports MODE_SELECT=1 and never puts a packet on the
+	 * lane looks like.
+	 */
+	gpiod_set_value_cansleep(imx355->reset_gpio, 1);	/* assert reset */
+	usleep_range(1000, 2000);
+
+	for (i = 0; i < ARRAY_SIZE(imx355_supplies); i++) {
+		ret = regulator_enable(imx355->supplies[i].consumer);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to enable %s\n",
+				      imx355_supplies[i].supply);
+			goto error_disable_regs;
+		}
+		usleep_range(1000, 2000);
+	}
 
 	ret = clk_prepare_enable(imx355->clk);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable clocks");
-
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx355_supplies),
-				    imx355->supplies);
 	if (ret) {
-		dev_err_probe(dev, ret, "failed to enable regulators");
+		dev_err_probe(dev, ret, "failed to enable clocks");
+		goto error_disable_regs;
+	}
+
+	if (imx355->cam_camtg)
+		ret = clk_prepare_enable(imx355->cam_camtg);
+	if (!ret && imx355->cam_seninf)
+		ret = clk_prepare_enable(imx355->cam_seninf);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to enable camsys gates");
 		goto error_disable_clocks;
 	}
 
+	dev_info(dev, "power_on: xclk %lu Hz, gates %s(%lu Hz)/%s(%lu Hz)\n",
+		 clk_get_rate(imx355->clk),
+		 imx355->cam_camtg ? "ok" : "absent",
+		 imx355->cam_camtg ? clk_get_rate(imx355->cam_camtg) : 0UL,
+		 imx355->cam_seninf ? "ok" : "absent",
+		 imx355->cam_seninf ? clk_get_rate(imx355->cam_seninf) : 0UL);
+
 	usleep_range(1000, 2000);
-	gpiod_set_value_cansleep(imx355->reset_gpio, 0);
+	gpiod_set_value_cansleep(imx355->reset_gpio, 0);	/* release reset */
 	usleep_range(10000, 11000);
 
 	return 0;
 
 error_disable_clocks:
+	clk_disable_unprepare(imx355->cam_seninf);
+	clk_disable_unprepare(imx355->cam_camtg);
 	clk_disable_unprepare(imx355->clk);
+error_disable_regs:
+	while (i--)
+		regulator_disable(imx355->supplies[i].consumer);
 	return ret;
 }
 
@@ -1038,7 +1194,7 @@ static int imx355_init_controls(struct imx355 *imx355)
 	int ret;
 
 	ctrl_hdlr = &imx355->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 12);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 13);
 	if (ret)
 		return ret;
 
@@ -1047,6 +1203,20 @@ static int imx355_init_controls(struct imx355 *imx355)
 						   &imx355->hwcfg->link_freq_menu);
 	if (imx355->link_freq)
 		imx355->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	/*
+	 * Mounting rotation, same as the main sensor: the module sits rotated
+	 * 90 degrees relative to the device's natural orientation.
+	 * libcamera's CameraSensor reads this control's *default* value to
+	 * build properties::Rotation and computeTransform(); without it the
+	 * camera reports 0 degrees and every application draws the ultra-wide
+	 * preview sideways.
+	 */
+	imx355->rotation = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+					     V4L2_CID_CAMERA_SENSOR_ROTATION,
+					     0, 270, 90, 90);
+	if (imx355->rotation)
+		imx355->rotation->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	/* pixel_rate = link_freq * 2 * nr_of_lanes / bits_per_sample */
 	pixel_rate = imx355->hwcfg->link_freq_menu * 2 * imx355->hwcfg->num_lanes;
@@ -1210,6 +1380,36 @@ static int imx355_probe(struct i2c_client *client)
 		return dev_err_probe(imx355->dev, -EINVAL,
 				     "external clock %lu is not supported\n",
 				     freq);
+
+	imx355->cam_camtg = devm_clk_get_optional(imx355->dev, "camsys_camtg");
+	if (IS_ERR(imx355->cam_camtg))
+		return dev_err_probe(imx355->dev, PTR_ERR(imx355->cam_camtg),
+				     "failed to get camsys_camtg clock\n");
+	imx355->cam_seninf = devm_clk_get_optional(imx355->dev, "camsys_seninf");
+	if (IS_ERR(imx355->cam_seninf))
+		return dev_err_probe(imx355->dev, PTR_ERR(imx355->cam_seninf),
+				     "failed to get camsys_seninf clock\n");
+
+	/*
+	 * Board MIPI lane switch: grab both SEL states and apply the requested
+	 * one.  See the mipi_sel module parameter above.
+	 */
+	imx355_switch_pinctrl = devm_pinctrl_get(imx355->dev);
+	if (IS_ERR(imx355_switch_pinctrl)) {
+		imx355_switch_pinctrl = NULL;
+	} else {
+		imx355_switch_state[0] =
+			pinctrl_lookup_state(imx355_switch_pinctrl, "mipi-sel-0");
+		imx355_switch_state[1] =
+			pinctrl_lookup_state(imx355_switch_pinctrl, "mipi-sel-1");
+		if (IS_ERR(imx355_switch_state[0]))
+			imx355_switch_state[0] = NULL;
+		if (IS_ERR(imx355_switch_state[1]))
+			imx355_switch_state[1] = NULL;
+		if (imx355_switch_sel >= 0 && imx355_switch_state[imx355_switch_sel])
+			pinctrl_select_state(imx355_switch_pinctrl,
+					     imx355_switch_state[imx355_switch_sel]);
+	}
 
 	ret = devm_regulator_bulk_get_const(imx355->dev,
 					    ARRAY_SIZE(imx355_supplies),
