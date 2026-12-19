@@ -7,6 +7,7 @@
  */
 
 #include <linux/version.h>
+#include <linux/sizes.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -146,17 +147,54 @@ static bool mtk_cam_dev_find_fmt(const struct mtk_cam_vdev_desc *desc,
 	return false;
 }
 
+/*
+ * Derived straight from the negotiated format's bpp.
+ *
+ * An earlier revision forced bpp = 8 for 10/12-bit Bayer on MT6833 because
+ * the engine was measured writing exactly one byte per pixel, leaving half of
+ * each 8160-byte line untouched.  That was a symptom, not a property of the
+ * block: on MT6833 CAMSV_FMT_SEL was never reprogrammed and stayed at the
+ * golden table's 8-bit value.  With FMT_SEL following the negotiated format
+ * the DMA writes a full 16-bit sample per pixel again, so bpl has to follow
+ * bpp.
+ */
 static void calc_bpl_size_pix_mp(const struct mtk_cam_format_info *fmtinfo,
-				 struct v4l2_pix_format_mplane *pix_mp)
+                                 struct v4l2_pix_format_mplane *pix_mp)
 {
-	unsigned int bpl;
-	unsigned int i;
+        unsigned int bpp = fmtinfo->bpp;
+        unsigned int bpl;
+        unsigned int i;
 
-	bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * fmtinfo->bpp, 8), 2);
+        /*
+         * The engine writes every line in 16-byte bursts, so a line that is
+         * not a multiple of 16 bytes gets written slightly long.  The vendor
+         * stack knew this: its PDAF window is XSIZE 639 / STRIDE 0x08070280
+         * for a negotiated 636 bytes per line, i.e. the window is rounded up
+         * to the next 16-byte boundary.  On the raw-10 path nothing rounded
+         * the window, so e.g. the 3280-wide ultra wide stream (4100 bytes
+         * per line) was written 12 bytes per line past its stride, overran
+         * the vb2 buffer, and scribbled pixel data into whatever pages
+         * followed the allocation -- after ~15 minutes of streaming that
+         * corrupted swap structures and page tables ("Bad swap offset
+         * entry", Oops in __handle_mm_fault under environ_read()).
+         *
+         * Round the stride up to 16 bytes in both the format advertised to
+         * userspace and the allocation: the DMA then writes exactly
+         * bytesperline * height, the buffer holds exactly that, and the
+         * extra 0..14 bytes per line are padding libcamera's debayer skips
+         * via the reported bytesperline.
+         */
+        bpl = ALIGN(DIV_ROUND_UP(pix_mp->width * bpp, 8), 16);
 
 	for (i = 0; i < pix_mp->num_planes; ++i) {
 		pix_mp->plane_fmt[i].bytesperline = bpl;
-		pix_mp->plane_fmt[i].sizeimage = bpl * pix_mp->height;
+		/*
+		 * One page of tail slack per buffer: the engine's 16-byte burst
+		 * drain can run a few bytes past the end of the frame, and the
+		 * slack keeps those writes inside the allocation instead of the
+		 * next slab object.
+		 */
+		pix_mp->plane_fmt[i].sizeimage = bpl * pix_mp->height + SZ_4K;
 	}
 }
 
@@ -191,7 +229,7 @@ static void mtk_cam_dev_load_default_fmt(struct mtk_cam_dev *cam)
 
 	vdev->fmtinfo = mtk_cam_format_info_by_fourcc(fmt->pixelformat);
 
-	calc_bpl_size_pix_mp(vdev->fmtinfo, fmt);
+ calc_bpl_size_pix_mp(vdev->fmtinfo, fmt);
 }
 
 /* -----------------------------------------------------------------------------
@@ -409,6 +447,7 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 	cam->stream_count++;
 
 	cam->sequence = (unsigned int)-1;
+	cam->buf_seq = 0;
 
 	/* Stream on the sub-device */
 	ret = v4l2_subdev_call(&cam->subdev, video, s_stream, 1);
@@ -529,9 +568,10 @@ static int mtk_cam_vidioc_querycap(struct file *file, void *fh,
 static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 				   struct v4l2_fmtdesc *f)
 {
-	struct mtk_cam_video_device *vdev = file_to_mtk_cam_video_device(file);
-	const struct mtk_cam_format_info *fmtinfo;
-	unsigned int i;
+        struct mtk_cam_dev *cam = video_drvdata(file);
+        struct mtk_cam_video_device *vdev = file_to_mtk_cam_video_device(file);
+        const struct mtk_cam_format_info *fmtinfo;
+        unsigned int i;
 
 	/* If mbus_code is not set enumerate all supported formats. */
 	if (!f->mbus_code) {
@@ -542,6 +582,9 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 		f->pixelformat = vdev->desc->fmts[f->index];
 		f->flags = 0;
 
+		dev_dbg(cam->dev,
+			"enum_fmt: mbus=0000 idx=%u -> fourcc=%08x\n",
+			f->index, f->pixelformat);
 		return 0;
 	}
 
@@ -553,17 +596,27 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 		return -EINVAL;
 
 	fmtinfo = mtk_cam_format_info_by_code(f->mbus_code);
-	if (!fmtinfo)
+	if (!fmtinfo) {
+		dev_info(cam->dev,
+			 "enum_fmt: mbus=%04x idx=%u -> no entry\n",
+			 f->mbus_code, f->index);
 		return -EINVAL;
+	}
 
 	for (i = 0; i < vdev->desc->num_fmts; ++i) {
 		if (vdev->desc->fmts[i] == fmtinfo->fourcc) {
 			f->pixelformat = fmtinfo->fourcc;
 			f->flags = 0;
+			dev_info(cam->dev,
+				 "enum_fmt: mbus=%04x idx=%u -> fourcc=%08x\n",
+				 f->mbus_code, f->index, f->pixelformat);
 			return 0;
 		}
 	}
 
+	dev_info(cam->dev,
+		 "enum_fmt: mbus=%04x -> fourcc=%08x not in stream_out_fmts\n",
+		 f->mbus_code, fmtinfo->fourcc);
 	return -EINVAL;
 }
 
@@ -596,7 +649,13 @@ static int mtk_cam_vidioc_try_fmt(struct file *file, void *fh,
 	pix_mp->num_planes = cam->conf->enableFH ? 2 : 1;
 
 	fmtinfo = mtk_cam_format_info_by_fourcc(pix_mp->pixelformat);
-	calc_bpl_size_pix_mp(fmtinfo, pix_mp);
+calc_bpl_size_pix_mp(fmtinfo, pix_mp);
+	dev_info(cam->dev,
+		 "try_fmt: fourcc=%08x code=0x%04x bpp=%u %ux%u bpl=%u sizeimage=%u\n",
+		 pix_mp->pixelformat, fmtinfo->code, fmtinfo->bpp,
+		 pix_mp->width, pix_mp->height,
+		 pix_mp->plane_fmt[0].bytesperline,
+		 pix_mp->plane_fmt[0].sizeimage);
 
 	/* Constant format fields */
 	pix_mp->colorspace = V4L2_COLORSPACE_SRGB;

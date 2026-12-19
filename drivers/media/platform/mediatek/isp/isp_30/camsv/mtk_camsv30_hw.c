@@ -21,6 +21,7 @@
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
 #include <linux/dma-mapping.h>
+#include <media/videobuf2-core.h>
 #include <media/videobuf2-dma-sg.h>
 
 #define MTK_CAMSV30_AUTOSUSPEND_DELAY_MS 100
@@ -77,7 +78,22 @@ static void fmt_to_sparams(u32 mbus_fmt, struct mtk_cam_sparams *sparams)
 		sparams->w_factor = 1;
 		sparams->module_en_pak = 0x4;
 		sparams->fmt_sel = 0x0;
-		sparams->pak = 0x7;
+		/*
+		 * PAK must keep the golden vendor value 0x48 here.
+		 *
+		 * This field, not FMT_SEL, is what decides how the engine packs
+		 * the samples.  It used to be overwritten with the placeholder 0x7
+		 * (a value with no vendor reference behind it), and with that the
+		 * DMA kept emitting 16-bit words holding RAW10 shifted left by six
+		 * bits -- measured: every even byte a multiple of 64 and every
+		 * 16-bit sample a multiple of 64, max >> 6 = 582.  Reading that as
+		 * one byte per pixel yields a stream where only the top two bits of
+		 * each sample survive.
+		 *
+		 * 0x48 is what the stock Android dump has in 0x04c, and it is the
+		 * value the earlier working 8-bit capture ran with.
+		 */
+		sparams->pak = 0x48;
 		/*
 		 * 0x0807, not the 0x000b the wider formats use.  This is the only
 		 * stride-format field in the whole driver with a vendor reference:
@@ -360,9 +376,34 @@ static void mt6833_camsv_replay(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 
 	mtk_camsv30_abs_write(cam_dev, 0x0138, (w * sparams->w_factor) << 16);
 	mtk_camsv30_abs_write(cam_dev, 0x013c, h << 16);
-	mtk_camsv30_abs_write(cam_dev, 0x0430, bpl - 1U);
+	/*
+	 * IMGO XSIZE is the number of *pixels* per line minus one, not the
+	 * 16-byte-aligned line stride minus one.  The two only coincide when
+	 * the width is a multiple of 16 (4080, 3264, 2304, 1920 all are).  For
+	 * the IMX355 1640x1232 binned mode the stride is padded to 1648, and
+	 * writing XSIZE=1647 makes the engine drop every other line: only 616
+	 * rows land in memory and all of them carry the same Bayer row phase.
+	 * Measured live: poking 0x0430 from 1647 to 1639 restores all 1232
+	 * rows with alternating row parity without touching anything else.
+	 */
+	mtk_camsv30_abs_write(cam_dev, 0x0430, (w * sparams->w_factor) - 1U);
 	mtk_camsv30_abs_write(cam_dev, 0x0434, h - 1U);
 	mtk_camsv30_abs_write(cam_dev, 0x0438, sparams->imgo_stride | bpl);
+
+		/*
+		 * The replay table was captured from a stream running in the
+		 * engine's 8-bit mode -- it carries 0x014 = 0 and 0x04c = 0x48,
+		 * which is exactly why the DMA delivered one byte per pixel even
+		 * though the media bus said 10 bits.  The geometry writes just
+		 * above already come from the negotiated format, so the pixel
+		 * format has to follow it as well; otherwise every consumer reads
+		 * the buffer as 16-bit samples and pairs up neighbouring pixels.
+		 *
+		 * Offsets are absolute: FMT_SEL lives at 0x014 and PAK at 0x04c in
+		 * this block's map (the same numbers the Android dump uses).
+		 */
+		mtk_camsv30_abs_write(cam_dev, 0x0014, sparams->fmt_sel);
+		mtk_camsv30_abs_write(cam_dev, 0x004c, sparams->pak);
 
 	/*
 	 * 0x0168 encodes (width << 16) | (height + 1).  The captured value
@@ -378,10 +419,11 @@ static void mt6833_camsv_replay(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 			      ((w * sparams->w_factor) << 16) | (h + 1));
 
 dev_info(cam_dev->dev,
-		 "vendor-exact CAMSV replay: %u registers, 0x030=%08x 0x04c=%08x 0x438=%08x\n",
+		 "vendor-exact CAMSV replay: %u registers, 0x014=%08x 0x04c=%08x 0x030=%08x 0x438=%08x\n",
 		 (unsigned int)ARRAY_SIZE(mt6833_pdaf_prog),
-		 mtk_camsv30_abs_read(cam_dev, 0x030),
+		 mtk_camsv30_abs_read(cam_dev, 0x014),
 		 mtk_camsv30_abs_read(cam_dev, 0x04c),
+		 mtk_camsv30_abs_read(cam_dev, 0x030),
 		 mtk_camsv30_abs_read(cam_dev, 0x0438));
 }
 
@@ -447,6 +489,11 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 	struct mtk_cam_sparams sparams;
 
 	fmt_to_sparams(mbus_fmt, &sparams);
+
+	dev_info(cam_dev->dev,
+		 "setup: mbus=0x%04x w=%u h=%u bpl=%u fmt_sel=%08x pak=%08x mstride=%08x\n",
+		 mbus_fmt, w, h, bpl, sparams.fmt_sel, sparams.pak,
+		 sparams.imgo_stride);
 
 	if (pm_runtime_get_sync(cam_dev->dev) < 0) {
 		dev_err(cam_dev->dev, "failed to get pm_runtime\n");
@@ -594,7 +641,9 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 		 * invisible only because the INT_EN value this replaced happened to
 		 * leave bit 16 clear.
 		 */
-		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833, bpl - 1U);
+		/* XSIZE is width-1, not stride-1; see mt6833_camsv_replay(). */
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833,
+				       (w * sparams.w_factor) - 1U);
 		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_YSIZE_6833, h - 1U);
 		/*
 		 * Stride high half.  This used to be the literal 0x08070000, taken
@@ -637,7 +686,8 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 		/* IMGO config */
 		mtk_camsv30_write(cam_dev, 0x408, 0x61000000);
 		/* authoritative copy: this one lands after the shadow hold is released */
-		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833, bpl - 1U);
+		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE_6833,
+				       (w * sparams.w_factor) - 1U);
 		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_YSIZE_6833, h - 1U);
 		/* Stride high half: see the note on the first copy above. */
 		mtk_camsv30_img0_write(cam_dev, CAMSV_IMGO_SV_STRIDE_6833,
@@ -809,6 +859,38 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 	unsigned long flags = 0;
 	unsigned int irq_status;
 
+        /*
+         * After stream-off the engine still drains the tail of the frame
+         * that was in flight, but the buffers (and the dummy) are being
+         * torn down.  Refuse to touch the tracking lists once streaming
+         * is off: otherwise the tail interrupt re-programs the freed
+         * dummy IOVA and the DMA scribbles freed memory.
+         *
+         * But DO acknowledge the latch.  Without the write-back the status
+         * register stays set, the IRQ line stays asserted and this handler
+         * re-enters forever -- the storm freezes the whole machine with no
+         * panic and no trace (seen on b674: desktop and SSH dead after the
+         * first front-camera stream close).  Clearing the latch is enough;
+         * do NOT mask INT_EN here, because this guard also catches the
+         * spurious latch raised between VF enable and stream-on, and a mask
+         * there leaves the whole stream without interrupts (seen on b675).
+         */
+        if (!READ_ONCE(cam_dev->streaming)) {
+                static unsigned int tail_n;
+
+                irq_status = mtk_camsv30_read(cam_dev, CAMSV_INT_STATUS);
+                if (irq_status)
+                        mtk_camsv30_write(cam_dev, CAMSV_INT_STATUS,
+                                          irq_status);
+                if (tail_n < 4) {
+                        tail_n++;
+                        dev_info(cam_dev->dev,
+                                 "tail irq outside streaming: st=%08x (n=%u)\n",
+                                 irq_status, tail_n);
+                }
+                return IRQ_HANDLED;
+        }
+
 	spin_lock_irqsave(&cam_dev->irqlock, flags);
 
 	irq_status = mtk_camsv30_read(cam_dev, CAMSV_INT_STATUS);
@@ -939,7 +1021,7 @@ static irqreturn_t isp_irq_camsv30(int irq, void *data)
 						       struct mtk_cam_dev_buffer,
 						       list);
 			if (buf) {
-				buf->v4l2_buf.sequence = cam_dev->sequence;
+				buf->v4l2_buf.sequence = cam_dev->buf_seq++;
 				buf->v4l2_buf.vb2_buf.timestamp = ktime_get_ns();
 				vb2_buffer_done(&buf->v4l2_buf.vb2_buf,
 						VB2_BUF_STATE_DONE);
@@ -1278,6 +1360,26 @@ static int mtk_camsv30_dbg_peek_show(struct seq_file *s, void *unused)
 	seq_printf(s, "imgo_base=%08x module_en=%08x\n",
 		   mtk_camsv30_img0_read(cam_dev, CAMSV_IMGO_SV_BASE_ADDR),
 		   mtk_camsv30_read(cam_dev, CAMSV_MODULE_EN));
+
+	/*
+	 * The 0x0500 bank is a second DMA window in this block.  The golden
+	 * vendor table only ever writes its FIFO/burst fields (0x051c, 0x052c,
+	 * 0x0530, 0x0534, 0x053c) and never a base address, so an engine fed
+	 * from here would DMA to whatever those registers happen to hold.  That
+	 * is a candidate for the recurring
+	 *   mtk-iommu: fault ... iova=0xfe000012 ... (larb=0 port=6) write
+	 * which only appears while streaming and corrupted kernel memory
+	 * badly enough to produce "Bad page map" in the soft IPA process.
+	 */
+	seq_printf(s, "bank2=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		   mtk_camsv30_abs_read(cam_dev, 0x0500),
+		   mtk_camsv30_abs_read(cam_dev, 0x0504),
+		   mtk_camsv30_abs_read(cam_dev, 0x0508),
+		   mtk_camsv30_abs_read(cam_dev, 0x050c),
+		   mtk_camsv30_abs_read(cam_dev, 0x0510),
+		   mtk_camsv30_abs_read(cam_dev, 0x0514),
+		   mtk_camsv30_abs_read(cam_dev, 0x0518),
+		   mtk_camsv30_abs_read(cam_dev, 0x051c));
 
 	if (!cam_dev->dummy.fhaddr || !cam_dev->dummy_size) {
 		seq_puts(s, "no dummy buffer (run VIDIOC_REQBUFS first)\n");
