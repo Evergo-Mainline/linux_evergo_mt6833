@@ -847,6 +847,23 @@ static void mtk_camsv30_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
                  * cleared here, before the stream is armed.
                  */
                 mtk_camsv30_abs_write(cam_dev, 0x0058, 0x00000000);
+
+                /*
+                 * CQ/frame-header DMA base (absolute 0x0804).
+                 *
+                 * The CAMSV block still writes two status words per frame
+                 * (at offsets 0x00 and 0x30) to the address programmed in
+                 * 0x0804 even though this driver does not enable the CQ
+                 * engine (0x0800 stays 0).  Android programs 0x0804 with
+                 * its CQ ring base (0xfdc80000).  With the register left
+                 * at its reset value of 0, every frame performed a write
+                 * to IOVA 0 and raised an IOMMU translation fault
+                 * (master larb13 port6, fault type 0x12).  Point it at a
+                 * private coherent scratch page so the writes stay mapped
+                 * and harmless.
+                 */
+                mtk_camsv30_abs_write(cam_dev, 0x0804,
+                                      (u32)cam_dev->scratch_dma);
         }
 
 	pm_runtime_put_autosuspend(cam_dev->dev);
@@ -1216,7 +1233,8 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 		      "imgo_base=%08x imgo_xsize=%08x imgo_ysize=%08x imgo_stride=%08x imgo_con=%08x\n"
 		      "tg_inter_st=%08x tg_0x48=%08x\n"
 		      "irqs=%u don=%u last_st=%08x last_inter_st=%08x\n"
-		      "win=%x,%x,%x,%x (all zero = computed)\n",
+		      "win=%x,%x,%x,%x (all zero = computed)\n"
+		      "scratch_dma=%pad cq_base_804=%08x cq_en_800=%08x\n",
 		      mtk_camsv30_read(cam_dev, CAMSV_MODULE_EN),
 		      mtk_camsv30_read(cam_dev, CAMSV_FMT_SEL),
 		      mtk_camsv30_read(cam_dev, CAMSV_INT_EN),
@@ -1236,7 +1254,10 @@ static ssize_t mtk_camsv30_dbg_regs_read(struct file *file,
 		      mtk6833_irq_n, mtk6833_don_n, mtk6833_last_st,
 		      mtk6833_last_inter_st,
 		      mtk6833_win_xsize, mtk6833_win_ysize,
-		      mtk6833_win_stride, mtk6833_win_con);
+		      mtk6833_win_stride, mtk6833_win_con,
+		      &cam_dev->scratch_dma,
+		      mtk_camsv30_abs_read(cam_dev, 0x0804),
+		      mtk_camsv30_abs_read(cam_dev, 0x0800));
 	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
 }
 
@@ -1709,8 +1730,29 @@ static int mtk_camsv30_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	//pm_runtime_get_sync(dev);
 
+	/*
+	 * Keep a coherent page mapped for the lifetime of the device.  It
+	 * must not be one of the streaming buffers, because the CQ/frame
+	 * header write channel stays programmed across start/stop and may
+	 * write as the pipeline drains after the last buffer is returned.
+	 */
+	cam_dev->scratch_cpu = dma_alloc_coherent(dev, PAGE_SIZE,
+						  &cam_dev->scratch_dma,
+						  GFP_KERNEL);
+	if (!cam_dev->scratch_cpu) {
+		dev_err(dev, "failed to allocate CQ scratch page\n");
+		pm_runtime_disable(dev);
+		return -ENOMEM;
+	}
+
 	/* Initialize the v4l2 common part */
 	ret = mtk_cam_dev_init(cam_dev);
+	if (ret) {
+		dma_free_coherent(dev, PAGE_SIZE, cam_dev->scratch_cpu,
+				  cam_dev->scratch_dma);
+		pm_runtime_disable(dev);
+		return ret;
+	}
 	if (!ret) {
 		struct dentry *dir = debugfs_create_dir("mtk-camsv", NULL);
 
@@ -1738,7 +1780,8 @@ static void mtk_camsv30_remove(struct platform_device *pdev)
 	mtk_cam_dev_cleanup(cam_dev);
 	pm_runtime_put_autosuspend(dev);
 	pm_runtime_disable(dev);
-
+	dma_free_coherent(dev, PAGE_SIZE, cam_dev->scratch_cpu,
+			  cam_dev->scratch_dma);
 }
 
 static const struct dev_pm_ops mtk_camsv30_pm_ops = {

@@ -179,6 +179,16 @@ struct mtk_cam_dev {
 	struct mtk_cam_dev_buffer dummy;
 	unsigned int dummy_size;
 	bool is_dummy_used;
+
+	/*
+	 * Coherent scratch page for the CAMSV CQ/frame-header DMA address
+	 * register (0x0804).  The block writes a couple of status words per
+	 * frame to that address even though this driver does not use the CQ
+	 * engine; with the register left at its reset value of 0 every frame
+	 * produced an IOMMU write fault at IOVA 0.
+	 */
+	void *scratch_cpu;
+	dma_addr_t scratch_dma;
 };
 
 struct mtk_cam_conf {
