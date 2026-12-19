@@ -428,8 +428,20 @@ static void mtk_iommu_tlb_flush_range_sync(unsigned long iova, size_t size,
 		 * Case2: The power/clock of infra iommu is always on, and it doesn't
 		 * have the device link with the master devices. This case should avoid
 		 * the PM status check.
+		 *
+		 * MT6833: the camera IOMMU has no bclk and no power domain, so runtime
+		 * suspend cannot actually gate the block, while its consumers (CAMSV,
+		 * the camera larbs) never hold a runtime PM reference on it - the
+		 * device sits in runtime-suspended state permanently.  Skipping the
+		 * flush because of that leaves stale translations behind whenever an
+		 * IOVA is reused: the DMA keeps writing the previous (already freed)
+		 * pages while the freshly mapped buffer stays untouched.  The
+		 * runtime-resume flush-all that would normally fix this up never
+		 * runs.  Only treat the PM state as a reason to skip when there is a
+		 * bclk that can actually be gated.
 		 */
-		check_pm_status = !MTK_IOMMU_HAS_FLAG(data->plat_data, PM_CLK_AO);
+		check_pm_status = !MTK_IOMMU_HAS_FLAG(data->plat_data, PM_CLK_AO) &&
+				  data->bclk;
 
 		if (check_pm_status) {
 			if (pm_runtime_get_if_in_use(data->dev) <= 0)
@@ -1910,10 +1922,25 @@ static const struct mtk_iommu_plat_data mt6833_data = {
 	.banks_enable	= {true},
 	.iova_region	= single_domain,
 	.iova_region_nr	= ARRAY_SIZE(single_domain),
-	/* Linear larb id mapping for the camera SMI larbs. */
-	.larbid_remap	= {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7},
-			   {8}, {9}, {10}, {11}, {12}, {13}, {14}, {15},
-			   {16}, {17}, {18}, {19}, {20}},
+	/*
+	 * Hardware fault IDs encode the vendor TF_LARB value as
+	 * (comm << 2) | sub_comm, not the mainline SMI larb number
+	 * (mt6833/mt_iommu_port.h):
+	 *   L0=0x00 L1=0x04 L2=0x10 L4=0x08 L5=0x09 L7=0x0c L8=0x05
+	 *   L9=0x14 L11=0x15 L13=0x1d L14=0x19 L16=0x1a L17=0x1f
+	 *   L18=0x1e L19=0x16 L20=0x17 CCU0=0x1c CCU1=0x18
+	 * For example L13_CAM_CAMSV4 = 0x1d -> comm 7, sub 1 -> larb13.
+	 */
+	.larbid_remap	= {
+		{0, MTK_INVALID_LARBID, MTK_INVALID_LARBID, MTK_INVALID_LARBID},
+		{1, 8, MTK_INVALID_LARBID, MTK_INVALID_LARBID},
+		{4, 5, MTK_INVALID_LARBID, MTK_INVALID_LARBID},
+		{7, MTK_INVALID_LARBID, MTK_INVALID_LARBID, MTK_INVALID_LARBID},
+		{2, MTK_INVALID_LARBID, MTK_INVALID_LARBID, MTK_INVALID_LARBID},
+		{9, 11, 19, 20},
+		{0, 14, 16, MTK_INVALID_LARBID},
+		{0, 13, 18, 17},
+	},
 };
 
 static const struct of_device_id mtk_iommu_of_ids[] = {
