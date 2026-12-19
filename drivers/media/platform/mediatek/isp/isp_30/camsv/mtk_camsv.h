@@ -142,6 +142,7 @@ struct mtk_cam_dev {
 	void __iomem *camsys;
 	void __iomem *infracfg;
 	struct device *dev;
+	void __iomem *base;	/* block base; regs/regs_tg/regs_img0 alias into it */
 	void __iomem *regs;
 	void __iomem *regs_img0;
 	void __iomem *regs_tg;

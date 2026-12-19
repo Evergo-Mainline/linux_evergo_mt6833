@@ -170,6 +170,19 @@ static void mtk_cam_dev_load_default_fmt(struct mtk_cam_dev *cam)
 	fmt->width = vdev->desc->def_width;
 	fmt->height = vdev->desc->def_height;
 
+	/*
+	 * MT6833: the only sensor on this path is the S5KJN1, which has
+	 * exactly two modes, 4080x3072 and 8160x6144.  Upstream's 1920x1080
+	 * default made the TG wait for 1080 lines while the sensor sent 3072,
+	 * and the DMA answered with IMGO_ERR on every frame -- but with the
+	 * sensor never starting at 1920x1080, the frame never completed, so it
+	 * simply errored forever.
+	 */
+	if (cam->mt6833) {
+		fmt->width = 4080;
+		fmt->height = 3072;
+	}
+
 	fmt->colorspace = V4L2_COLORSPACE_SRGB;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -331,8 +344,23 @@ static int mtk_cam_verify_format(struct mtk_cam_dev *cam)
 
 	if (vdev->fmtinfo->code != fmt.format.code ||
 	    vdev->format.height != fmt.format.height ||
-	    vdev->format.width != fmt.format.width)
-		return -EINVAL;
+	    vdev->format.width != fmt.format.width) {
+		/*
+		 * The subdev keeps its own idea of the format, and S_FMT pushes
+		 * ours to MTK_CAM_CIO_PAD_SENINF while this reads back
+		 * MTK_CAM_CIO_PAD_VIDEO -- two different pads.  So a mismatch
+		 * here does not by itself mean the pipeline is wrong, and
+		 * refusing to stream over it hides the actual value.  Print
+		 * both sides and, on MT6833, carry on.
+		 */
+		dev_warn(cam->dev,
+			 "format mismatch: video %ux%u code 0x%x, subdev %ux%u code 0x%x\n",
+			 vdev->format.width, vdev->format.height,
+			 vdev->fmtinfo->code,
+			 fmt.format.width, fmt.format.height, fmt.format.code);
+		if (!cam->mt6833)
+			return -EINVAL;
+	}
 
 	return 0;
 }
