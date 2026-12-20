@@ -17,6 +17,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/evergo_lcm.h>
+#include <linux/evergo_touch.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -245,6 +246,10 @@ const struct mtk_chip_config spi_ctrdata = {
 #endif
 
 static uint8_t bTouchIsAwake;
+static bool nvt_ts_ready;
+
+static void nvt_display_resume_work_fn(struct work_struct *work);
+static DECLARE_WORK(nvt_display_resume_work, nvt_display_resume_work_fn);
 
 /* evergo: interrupt storm guard.
  *
@@ -1765,6 +1770,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		nvt_rst_gpiod = NULL;
 	}
 
+	nvt_ts_ready = false;
 	NVT_LOG("start\n");
 
 	ts = kmalloc(sizeof(struct nvt_ts_data), GFP_KERNEL);
@@ -2104,6 +2110,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 #endif
 
 	nvt_irq_enable(true);
+	nvt_ts_ready = true;
 
 	return 0;
 
@@ -2192,6 +2199,9 @@ static void nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
 
+	nvt_ts_ready = false;
+	cancel_work_sync(&nvt_display_resume_work);
+
 #if 0 /* evergo: fb-notifier API gone */
 #ifdef _MSM_DRM_NOTIFY_H_
 	if (msm_drm_unregister_client(&ts->drm_notif))
@@ -2263,6 +2273,8 @@ static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
 
+	nvt_ts_ready = false;
+	cancel_work_sync(&nvt_display_resume_work);
 	nvt_irq_enable(false);
 
 #if 0 /* evergo: fb-notifier API gone */
@@ -2402,6 +2414,12 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	mutex_lock(&ts->lock);
 
+	if (bTouchIsAwake) {
+		mutex_unlock(&ts->lock);
+		NVT_LOG("Touch is already resume\n");
+		return 0;
+	}
+
 	NVT_LOG("start\n");
 
 	/* evergo: suspend puts the controller into deep sleep (host command
@@ -2449,6 +2467,49 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	return 0;
 }
+
+void evergo_touch_display_off(void)
+{
+	if (!ts || !nvt_ts_ready)
+		return;
+
+	cancel_work_sync(&nvt_display_resume_work);
+	nvt_irq_enable(false);
+
+	if (ts && nvt_ts_ready)
+		nvt_ts_suspend(&ts->client->dev);
+}
+EXPORT_SYMBOL_GPL(evergo_touch_display_off);
+
+static void nvt_display_resume_work_fn(struct work_struct *work)
+{
+	if (!ts || !nvt_ts_ready)
+		return;
+
+	/*
+	 * k16a_prepare() power-cycled and reset the shared TDDI module, so
+	 * the touch core has lost its firmware even though bTouchIsAwake may
+	 * still be set.  Force the resume path to reload it.
+	 */
+	mutex_lock(&ts->lock);
+	if (!nvt_ts_ready) {
+		mutex_unlock(&ts->lock);
+		return;
+	}
+	bTouchIsAwake = 0;
+	mutex_unlock(&ts->lock);
+
+	nvt_ts_resume(&ts->client->dev);
+}
+
+void evergo_touch_display_on(void)
+{
+	if (!ts || !nvt_ts_ready)
+		return;
+
+	schedule_work(&nvt_display_resume_work);
+}
+EXPORT_SYMBOL_GPL(evergo_touch_display_on);
 
 
 #if 0 /* evergo: fb-notifier API gone */
