@@ -21,6 +21,7 @@
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/evergo_lcm.h>
+#include <linux/evergo_touch.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -301,6 +302,12 @@ static int k16a_prepare(struct drm_panel *panel)
 
 	ctx->prepared = true;
 
+	/* The module power cycle and reset above also reset the touch core of
+	 * the NT36672C TDDI.  Have the touch driver reload its firmware now
+	 * that the panel is back up; the work is asynchronous so the panel
+	 * commit itself is not delayed by the firmware download. */
+	evergo_touch_display_on();
+
 	return 0;
 }
 
@@ -311,6 +318,9 @@ static int k16a_unprepare(struct drm_panel *panel)
 	if (!ctx->prepared) {
 		return 0;
 	}
+
+	/* Stop touch before the shared module rails go down. */
+	evergo_touch_display_off();
 
 	K16A_DCS(ctx, MIPI_DCS_SET_DISPLAY_OFF);
 	usleep_range(20000, 20001);
